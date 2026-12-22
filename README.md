@@ -17,7 +17,7 @@ Mod manager for GP Bikes and MX Bikes, on Linux (Steam/Proton) and Windows.
 
 Get it from [Releases](https://github.com/viik2k/Baffle/releases/latest).
 
-- **Linux:** the `.AppImage`. Make it executable and run it. It needs `bsdtar` (Debian and Ubuntu: `libarchive-tools`; Arch: `libarchive`).
+- **Linux:** the `.AppImage`. Put it where you want to keep it, make it executable and run it. The first start adds Baffle to the app menu and the desktop. If you move the file, start it once from its new place and the icons follow. It needs `bsdtar` (Debian and Ubuntu: `libarchive-tools`; Arch: `libarchive`).
 - **Windows:** the `-setup.exe`. It isn't code-signed, so SmartScreen will warn you. Windows is new and has had little testing.
 
 On start, Baffle asks GitHub whether there is a newer release. It makes no other connections of its own.
@@ -38,6 +38,7 @@ Needs Rust and `bsdtar`. On Linux also the WebKitGTK 4.1 development package. A 
 
 - `src/mods.rs`: finds, installs, moves and removes mods. No UI code.
 - `src/main.rs`: finds the games, updates, and the commands the UI calls.
+- `src/shortcuts.rs`: the menu entry and desktop icon on Linux.
 - `ui/`: the interface. Plain HTML, CSS and JS, no build step.
 
 ## Release

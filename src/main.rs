@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod mods;
+#[cfg(target_os = "linux")]
+mod shortcuts;
 
 use mods::{Answers, Candidate, Item, Outcome, R, ini_get};
 use serde::Serialize;
@@ -323,6 +325,18 @@ fn main() {
                     None => Response::builder().status(404).body(vec![]).unwrap(),
                 });
             });
+        })
+        .setup(|_app| {
+            #[cfg(target_os = "linux")]
+            {
+                let app = _app.handle().clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = shortcuts::refresh(&app) {
+                        eprintln!("Couldn't update the menu entry: {e}");
+                    }
+                });
+            }
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             status, set_enabled, remove, install, downloads, pick_files, pick_folder, open, find_update, install_update
