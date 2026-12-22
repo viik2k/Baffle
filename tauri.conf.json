@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Baffle",
+  "identifier": "io.github.viik2k.baffle",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Baffle",
+        "width": 1240,
+        "height": 820,
+        "minWidth": 820,
+        "minHeight": 560,
+        "decorations": false,
+        "backgroundColor": "#1b1b20"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: art: http://art.localhost; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "appimage",
+      "nsis"
+    ],
+    "createUpdaterArtifacts": true,
+    "category": "Utility",
+    "shortDescription": "Mod manager for GP Bikes and MX Bikes",
+    "license": "GPL-3.0-or-later",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/viik2k/Baffle/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4NTZDMjhCOThGMEIxNzAKUldSd3NmQ1lpOEpXS0M5LzdISmlwZ09lTlpPQlh6VFBGS1VjUkY2MmdXU21QQ3V4ZDREeEFaTm8K",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

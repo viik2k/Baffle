@@ -1,0 +1,335 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod mods;
+
+use mods::{Answers, Candidate, Item, Outcome, R, ini_get};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use tauri::http::{Response, header};
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Manager, Window};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
+
+struct Game {
+    id: &'static str,
+    name: &'static str,
+    /// Name of the .exe and of the .ini beside it.
+    exe: &'static str,
+    appid: &'static str,
+    site: &'static str,
+}
+
+const GAMES: [Game; 2] = [
+    Game { id: "gp", name: "GP Bikes", exe: "gpbikes", appid: "848050", site: "https://gpb-mods.com" },
+    Game { id: "mx", name: "MX Bikes", exe: "mxbikes", appid: "655500", site: "https://mxb-mods.com" },
+];
+
+fn game(id: &str) -> R<&'static Game> {
+    GAMES.iter().find(|g| g.id == id).ok_or_else(|| format!("Unknown game {id}"))
+}
+
+// ---------------------------------------------------------------- finding things
+
+fn steam_roots(app: &AppHandle) -> Vec<PathBuf> {
+    // ponytail: the default Steam folders only. Read the registry if someone moved it on Windows.
+    let home = app.path().home_dir().unwrap_or_default();
+    [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"]
+        .iter()
+        .map(|p| home.join(p))
+        .chain([PathBuf::from(r"C:\Program Files (x86)\Steam")])
+        .filter(|p| p.join("steamapps").is_dir())
+        .collect()
+}
+
+/// The value of a `"key"  "value"` line in Steam's .vdf and .acf files.
+fn vdf<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = String> + 'a {
+    text.lines().filter_map(move |l| {
+        let mut quoted = l.split('"').skip(1).step_by(2);
+        (quoted.next()? == key).then(|| quoted.next().map(|v| v.replace(r"\\", r"\")))?
+    })
+}
+
+fn libraries(app: &AppHandle) -> Vec<PathBuf> {
+    let mut all = steam_roots(app);
+    for root in all.clone() {
+        let text = fs::read_to_string(root.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
+        all.extend(vdf(&text, "path").map(PathBuf::from));
+    }
+    all
+}
+
+/// Where Steam installed the game, if it did.
+fn install_dir(app: &AppHandle, g: &Game) -> Option<PathBuf> {
+    libraries(app).into_iter().find_map(|lib| {
+        let text = fs::read_to_string(lib.join(format!("steamapps/appmanifest_{}.acf", g.appid))).ok()?;
+        let dir = lib.join("steamapps/common").join(vdf(&text, "installdir").next()?);
+        dir.join(format!("{}.exe", g.exe)).is_file().then_some(dir)
+    })
+}
+
+/// Linux only knows these folders when xdg-user-dirs is set up.
+fn user_dir(app: &AppHandle, found: tauri::Result<PathBuf>, name: &str) -> PathBuf {
+    found.unwrap_or_else(|_| app.path().home_dir().unwrap_or_default().join(name))
+}
+
+fn folders_file(app: &AppHandle) -> R<PathBuf> {
+    app.path().app_config_dir().map(|d| d.join("folders.json")).map_err(|e| e.to_string())
+}
+
+/// Mods folders the user picked by hand, by game id.
+fn picked_folders(app: &AppHandle) -> BTreeMap<String, PathBuf> {
+    folders_file(app).ok().and_then(|f| fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// The mods folder the game reads. None until the game has run once and made its documents folder.
+fn mods_dir(app: &AppHandle, g: &Game) -> Option<PathBuf> {
+    if let Some(p) = picked_folders(app).remove(g.id) {
+        return Some(p);
+    }
+    let docs = Path::new("PiBoSo").join(g.name);
+    // Under Proton the game has its own Documents folder, inside its prefix.
+    let drives = libraries(app).into_iter().map(|l| l.join("steamapps/compatdata").join(g.appid).join("pfx/drive_c"));
+    let mut homes: Vec<(PathBuf, Option<PathBuf>)> =
+        drives.map(|c| (c.join("users/steamuser/Documents").join(&docs), Some(c))).collect();
+    homes.push((user_dir(app, app.path().document_dir(), "Documents").join(&docs), None));
+    let (home, drive_c) = homes.into_iter().find(|(h, _)| h.is_dir())?;
+
+    // `folder=` under [mods] moves the mods folder, in the user's global.ini or the game's own .ini.
+    let inis = [Some(home.join("global.ini")), install_dir(app, g).map(|d| d.join(format!("{}.ini", g.exe)))];
+    let moved = inis.into_iter().flatten().find_map(|f| ini_get(&String::from_utf8_lossy(&fs::read(f).ok()?), "mods", "folder"));
+    Some(match moved {
+        Some(p) => native_path(&p, drive_c.as_deref()),
+        None => home.join("mods"),
+    })
+}
+
+/// Turns a path the game sees under Proton into one that works here.
+fn native_path(p: &str, drive_c: Option<&Path>) -> PathBuf {
+    let (Some(c), Some((drive, rest))) = (drive_c, p.split_once(':')) else { return PathBuf::from(p) };
+    let rest = rest.replace('\\', "/");
+    let rest = rest.trim_start_matches('/');
+    if drive.eq_ignore_ascii_case("z") { Path::new("/").join(rest) } else { c.join(rest) }
+}
+
+/// Changes to mod files happen one at a time.
+static BUSY: Mutex<()> = Mutex::new(());
+fn busy() -> MutexGuard<'static, ()> {
+    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn need_mods(app: &AppHandle, id: &str) -> R<PathBuf> {
+    let g = game(id)?;
+    mods_dir(app, g).ok_or_else(|| format!("{} has no mods folder yet. Start the game once so it can make one.", g.name))
+}
+
+// ---------------------------------------------------------------- commands
+// `async` here means "not on the main thread".
+
+#[derive(Serialize)]
+struct Status {
+    id: &'static str,
+    name: &'static str,
+    installed: bool,
+    folder: Option<PathBuf>,
+    picked: bool,
+    site: &'static str,
+    mods: Vec<Item>,
+}
+
+#[tauri::command(async)]
+fn status(app: AppHandle) -> Vec<Status> {
+    let _lock = busy();
+    let picked = picked_folders(&app);
+    GAMES
+        .iter()
+        .map(|g| {
+            let folder = mods_dir(&app, g);
+            Status {
+                id: g.id,
+                name: g.name,
+                installed: install_dir(&app, g).is_some(),
+                mods: folder.as_deref().map(mods::list).unwrap_or_default(),
+                folder,
+                picked: picked.contains_key(g.id),
+                site: g.site,
+            }
+        })
+        .collect()
+}
+
+#[tauri::command(async)]
+fn set_enabled(app: AppHandle, game: &str, rel: &str, enable: bool) -> R<()> {
+    let _lock = busy();
+    mods::set_enabled(&need_mods(&app, game)?, rel, enable)
+}
+
+#[tauri::command(async)]
+fn remove(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<()> {
+    let _lock = busy();
+    mods::remove(&need_mods(&app, game)?, rel, enabled)
+}
+
+#[tauri::command(async)]
+fn install(app: AppHandle, game: &str, path: PathBuf, answers: Answers) -> R<Outcome> {
+    let _lock = busy();
+    let folder = need_mods(&app, game)?;
+    mods::install(&folder, install_dir(&app, self::game(game)?).as_deref(), &path, &answers)
+}
+
+#[tauri::command(async)]
+fn downloads(app: AppHandle) -> Vec<Candidate> {
+    mods::candidates(&user_dir(&app, app.path().download_dir(), "Downloads"))
+}
+
+#[tauri::command(async)]
+fn pick_files(window: Window) -> Vec<PathBuf> {
+    let files = window.dialog().file().set_parent(&window)
+        .add_filter("Mods", &["zip", "rar", "7z", "pkz", "pnt"])
+        .blocking_pick_files();
+    files.unwrap_or_default().into_iter().filter_map(|f| f.into_path().ok()).collect()
+}
+
+/// Lets the user choose the mods folder, or goes back to finding it. False if they cancelled.
+#[tauri::command(async)]
+fn pick_folder(window: Window, game: &str, reset: bool) -> R<bool> {
+    let app = window.app_handle();
+    let mut picked = picked_folders(app);
+    if reset {
+        picked.remove(game);
+    } else {
+        let Some(dir) = window.dialog().file().set_parent(&window).blocking_pick_folder() else { return Ok(false) };
+        picked.insert(self::game(game)?.id.into(), dir.into_path().map_err(|e| e.to_string())?);
+    }
+    let file = folders_file(app)?;
+    fs::create_dir_all(file.parent().unwrap())
+        .and_then(|_| fs::write(&file, serde_json::to_vec_pretty(&picked).unwrap()))
+        .map_err(|e| format!("Couldn't save that: {e}"))?;
+    Ok(true)
+}
+
+/// `what` is "play", "store", "site", "folder", or a mod to show in the file manager.
+#[tauri::command(async)]
+fn open(app: AppHandle, game: &str, what: &str, enabled: bool) -> R<()> {
+    let g = self::game(game)?;
+    let url = |u: String| app.opener().open_url(u, None::<&str>);
+    match what {
+        "play" => url(format!("steam://rungameid/{}", g.appid)),
+        "store" => url(format!("steam://install/{}", g.appid)),
+        "site" => url(g.site.into()),
+        "folder" => {
+            let dir = need_mods(&app, game)?;
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            app.opener().open_path(dir.to_string_lossy(), None::<&str>)
+        }
+        rel => app.opener().reveal_item_in_dir(mods::locate(&need_mods(&app, game)?, rel, enabled)?),
+    }
+    .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------- updates
+
+/// A newer release on GitHub. The plugin only accepts files signed with our key.
+async fn newer(app: &AppHandle) -> R<Option<Update>> {
+    // A plain `cargo build` binary can't replace itself, so it doesn't look.
+    if tauri::utils::platform::bundle_type().is_none() {
+        return Ok(None);
+    }
+    app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| format!("Couldn't check for updates: {e}"))
+}
+
+#[tauri::command]
+async fn find_update(app: AppHandle) -> R<Option<String>> {
+    Ok(newer(&app).await?.map(|u| u.version))
+}
+
+/// Downloads the update, puts it in place and restarts. Sends the percentage as it goes.
+#[tauri::command]
+async fn install_update(app: AppHandle, progress: Channel<u64>) -> R<()> {
+    let update = newer(&app).await?.ok_or("This is already the newest version")?;
+    let (mut got, mut last) = (0, 0);
+    let on_chunk = |n: usize, total: Option<u64>| {
+        got += n as u64;
+        let percent = got * 100 / total.unwrap_or(u64::MAX).max(1);
+        if percent != last {
+            last = percent;
+            let _ = progress.send(percent);
+        }
+    };
+    let bytes = update.download(on_chunk, || {}).await.map_err(|e| format!("Couldn't download the update: {e}"))?;
+    let _lock = busy(); // never restart while mods are being moved
+    update.install(bytes).map_err(|e| format!("Couldn't install the update: {e}"))?;
+    app.restart()
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// art://localhost/hero/gp or /thumb/gp/1/tracks/Foo (1 = enabled).
+fn art(app: &AppHandle, path: &str) -> Option<(Vec<u8>, &'static str)> {
+    let mut parts = path.trim_start_matches('/').splitn(4, '/');
+    let (kind, g) = (parts.next()?, game(parts.next()?).ok()?);
+    // Steam keeps the store art of every game in the library, installed or not.
+    let steam = |file: &str| {
+        steam_roots(app).iter().find_map(|r| fs::read(r.join("appcache/librarycache").join(g.appid).join(file)).ok())
+    };
+    match kind {
+        "hero" => Some((steam("library_hero.jpg")?, "image/jpeg")),
+        "thumb" => {
+            let enabled = parts.next()? == "1";
+            Some((mods::thumbnail(&mods_dir(app, g)?, parts.next()?, enabled)?, "image/jpeg"))
+        }
+        _ => None,
+    }
+}
+
+fn main() {
+    // WebKit on NVIDIA under Wayland dies at startup with "Error 71 (Protocol error)" unless the
+    // driver's explicit sync is off. Other drivers ignore this, and it keeps GPU rendering.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
+        // SAFETY: nothing else is running yet.
+        unsafe { std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1") };
+    }
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .register_asynchronous_uri_scheme_protocol("art", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let path = percent_encoding::percent_decode_str(request.uri().path()).decode_utf8_lossy().into_owned();
+                responder.respond(match art(&app, &path) {
+                    Some((bytes, mime)) => Response::builder().header(header::CONTENT_TYPE, mime).body(bytes).unwrap(),
+                    None => Response::builder().status(404).body(vec![]).unwrap(),
+                });
+            });
+        })
+        .invoke_handler(tauri::generate_handler![
+            status, set_enabled, remove, install, downloads, pick_files, pick_folder, open, find_update, install_update
+        ])
+        .run(tauri::generate_context!())
+        .expect("couldn't start Baffle");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steam_files() {
+        let text = "\"0\"\n{\n\t\"path\"\t\t\"D:\\\\Games\"\n}\n\"1\"\n{\n\"path\" \"/mnt/games\"\n\"label\" \"\"\n}";
+        assert_eq!(vdf(text, "path").collect::<Vec<_>>(), [r"D:\Games", "/mnt/games"]);
+    }
+
+    #[test]
+    fn proton_paths() {
+        let c = Some(Path::new("/pfx/drive_c"));
+        assert_eq!(native_path(r"Z:\home\me\mods", c), Path::new("/home/me/mods"));
+        assert_eq!(native_path(r"C:\mods", c), Path::new("/pfx/drive_c/mods"));
+        assert_eq!(native_path(r"D:\mods", None), Path::new(r"D:\mods"));
+    }
+}

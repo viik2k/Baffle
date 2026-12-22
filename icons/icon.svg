@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- An exhaust seen end-on: outer can, perforated baffle, open core. -->
+  <defs>
+    <linearGradient id="steel" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f7f5f0"/><stop offset=".5" stop-color="#a9a8ae"/><stop offset="1" stop-color="#e2e0dc"/></linearGradient>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ee343a"/><stop offset="1" stop-color="#b9161c"/></linearGradient>
+  </defs>
+  <circle cx="256" cy="256" r="240" fill="url(#steel)"/>
+  <circle cx="256" cy="256" r="204" fill="#17171b"/>
+  <circle cx="256" cy="256" r="188" fill="url(#plate)"/>
+  <circle cx="256.0" cy="120.0" r="27" fill="#17171b"/>
+  <circle cx="335.9" cy="146.0" r="27" fill="#17171b"/>
+  <circle cx="385.3" cy="214.0" r="27" fill="#17171b"/>
+  <circle cx="385.3" cy="298.0" r="27" fill="#17171b"/>
+  <circle cx="335.9" cy="366.0" r="27" fill="#17171b"/>
+  <circle cx="256.0" cy="392.0" r="27" fill="#17171b"/>
+  <circle cx="176.1" cy="366.0" r="27" fill="#17171b"/>
+  <circle cx="126.7" cy="298.0" r="27" fill="#17171b"/>
+  <circle cx="126.7" cy="214.0" r="27" fill="#17171b"/>
+  <circle cx="176.1" cy="146.0" r="27" fill="#17171b"/>
+  <circle cx="256" cy="256" r="84" fill="url(#steel)"/>
+  <circle cx="256" cy="256" r="64" fill="#17171b"/>
+</svg>
