@@ -43,8 +43,10 @@ Needs Rust and `bsdtar`. On Linux also the WebKitGTK 4.1 development package. A 
 
 ## Release
 
-1. Raise `version` in `Cargo.toml`, run `cargo build`, commit.
-2. `git tag v0.1.1 && git push origin main v0.1.1`. GitHub builds and signs a draft release.
+Changes collect on `staging`, so one release ships them together. `main` is what's released.
+
+1. On `staging`, raise `version` in `Cargo.toml`, run `cargo build`, commit.
+2. `git switch main && git merge staging && git tag v0.2.0 && git push origin main v0.2.0`. GitHub builds and signs a draft release.
 3. Try the draft, then publish it. Every installed copy offers it from then on.
 
 Updates are signed with the `TAURI_SIGNING_PRIVATE_KEY` repository secret. If that key is lost, installed copies can't be updated any more.

@@ -236,7 +236,7 @@ async function load(opts) {
   if (!same || opts) render(opts)
 }
 
-const open = (what, enabled = true) => invoke('open', { game: view.game, what, enabled }).catch(e => toast(e))
+const open = (what, enabled = true) => invoke('open', { game: view.game, what, enabled }).catch(e => oops(e))
 
 async function toggle(m, on) {
   const set = v => { m.enabled = v; m.card.box.checked = v; m.card.node.classList.toggle('off', !v); chrome(current()) }
@@ -247,7 +247,7 @@ async function toggle(m, on) {
     await invoke('set_enabled', { game: view.game, rel: m.rel, enable: on })
   } catch (e) {
     set(!on)
-    toast(e)
+    oops(e)
   }
   m.card.box.disabled = false
 }
@@ -255,53 +255,132 @@ async function toggle(m, on) {
 async function pickFolder(reset) {
   try {
     if (await invoke('pick_folder', { game: view.game, reset })) await load({ entrance: true })
-  } catch (e) { toast(e) }
+  } catch (e) { oops(e) }
 }
 
-let queue = Promise.resolve()
+const WAITING = 'Waiting for your answer'
+let run = null // the install that's going. Files added meanwhile join it.
 function install(paths) {
   const game = current()
-  if (!game.folder) return toast(`${game.name} has no mods folder yet. Start the game once so it can make one.`)
-  for (const p of paths) queue = queue.then(() => installOne(game, p)).catch(e => toast(e))
+  if (!game.folder) return notice().set({ kind: 'bad', title: `${game.name} has no mods folder yet`, text: 'Start the game once so it can make one.' })
+  const files = paths.map(path => ({ game, path }))
+  if (run) { run.files.push(...files); run.tell() } else if (files.length) installAll(files)
 }
 
-async function installOne(game, path) {
-  const file = path.split(/[\\/]/).pop()
+async function installAll(files) {
+  const job = notice(), added = new Set(), names = [], errors = []
+  let n = 0, title = 'Installing', replaced = 0, note
+  const name = () => files[n].path.split(/[\\/]/).pop()
+  const tell = (now = title) => job.set({ kind: 'busy', icon: 'misc', title: title = now, text: name(), share: files.length > 1 && `${n + 1}/${files.length}`, done: title === WAITING ? 0 : null })
+  run = { files, tell }
+  for (; n < files.length; n++) {
+    try {
+      const out = await installOne(files[n], tell)
+      if (!out) continue // they chose not to
+      names.push(name())
+      replaced += out.replaced
+      note ??= out.note
+      show(files[n].game.id)
+      await load()
+      for (const m of current().mods.filter(m => m.enabled && out.installed.some(f => f === m.rel || f.startsWith(m.rel + '/')))) {
+        added.add(m)
+        const node = m.card?.node
+        if (node) { node.classList.remove('new'); void node.offsetWidth; node.classList.add('new') }
+      }
+    } catch (e) { errors.push(e) }
+  }
+  run = null
+
+  if (names.length) {
+    const paints = [...added].filter(m => m.category === 'paints'), mods = [...added].filter(m => m.category !== 'paints')
+    const main = mods.length ? mods : paints, only = main.length === 1 && main[0]
+    const what = only ? only.label : main.length ? `${main.length} ${mods.length ? 'mods' : 'paints'}` : some(names)
+    const extra = mods.length && paints.length && `${paints.length} paint${paints.length === 1 ? '' : 's'}`
+    const text = note ?? [only ? facts(only) : some(main.map(m => m.label)), extra].filter(Boolean).join(' · ')
+    job.set({ kind: 'good', title: `${replaced === names.length ? 'Replaced' : 'Installed'} ${what}`, text })
+  }
+  if (errors.length) (names.length ? notice() : job).set({ kind: 'bad', title: `${errors.length === 1 ? 'One file' : `${errors.length} files`} didn't install`, text: errors.join('\n') })
+  else if (!names.length) job.close()
+}
+
+/** Resolves with what the backend did, or null if a question was cancelled. */
+async function installOne({ game, path }, tell) {
   const answers = {}
   for (;;) {
-    const working = toast(`Installing ${file}`, { busy: true })
-    let out
-    try {
-      out = await invoke('install', { game: game.id, path, answers })
-    } finally { working.close() }
-    if (out.ask) {
-      if (!(answers[out.ask.kind] = await askWhere(out.ask))) return
-    } else if (out.conflicts.length) {
-      if (!(answers.replace = await askReplace(out.conflicts))) return
-    } else {
-      show(game.id)
-      await load()
-      const added = current().mods.filter(m => m.enabled && out.installed.some(f => f === m.rel || f.startsWith(m.rel + '/')))
-      for (const { card } of added) if (card) { card.node.classList.remove('new'); void card.node.offsetWidth; card.node.classList.add('new') }
-      const paints = added.filter(m => m.category === 'paints'), rest = added.filter(m => m.category !== 'paints')
-      const name = (mods, word) => mods.length === 1 ? mods[0].label : mods.length ? `${mods.length} ${word}` : ''
-      const what = [name(rest, 'mods'), name(paints, 'paints')].filter(Boolean).join(' and ') || file
-      return toast(`Installed ${what}${out.note ? `. ${out.note}` : ''}`)
-    }
+    tell(answers.replace ? 'Replacing' : 'Installing')
+    const out = await invoke('install', { game: game.id, path, answers })
+    if (!out.ask && !out.conflicts.length) return { ...out, replaced: !!answers.replace }
+    tell(WAITING)
+    const answer = await (out.ask ? askWhere(out.ask) : askReplace(game.id, out.conflicts))
+    if (!answer) return null
+    answers[out.ask?.kind ?? 'replace'] = answer
   }
 }
 
-function toast(text, { busy = false } = {}) {
-  const node = el('div.toast' + (busy ? '.busy' : ''), {}, String(text))
-  const close = () => node.animate({ opacity: 0, translate: '0 12px' }, { duration: 160, fill: 'forwards' }).finished.then(() => node.remove())
-  $('#toasts').append(node)
-  // A modal dialog covers everything else, unless this goes on top of it.
-  $('#toasts').popover = 'manual'
-  if ($('#toasts').matches(':popover-open')) $('#toasts').hidePopover()
-  $('#toasts').showPopover()
-  node.animate({ opacity: [0, 1], translate: ['0 24px', '0 0'], scale: [.94, 1] }, { duration: 500, easing: SPRING })
-  if (!busy) setTimeout(close, 3000 + String(text).length * 45)
-  return { close, say: t => { node.textContent = t } }
+// ---------------------------------------------------------------- messages
+
+const BADGES = { good: 'check', bad: 'alert' }
+
+/**
+ * A message at the bottom of the window. `set` changes it in place, so a job keeps the same one from
+ * start to finish. Kinds: `busy` stays, `good` leaves by itself, `bad` waits until it's dismissed.
+ * `share` is the short figure on the right, `done` how full the bar is (0 to 1) when that's known.
+ */
+function notice() {
+  const box = $('#notices'), badge = el('span.badge'), title = el('b'), text = el('small'), share = el('span.share', { ariaHidden: 'true' })
+  const node = el('div.notice', {}, badge, el('div', {}, title, text), share, el('button.icon', { ariaLabel: 'Dismiss', onclick: close }, icon('x')), el('i.bar'))
+  let now = {}, timer
+  const wait = () => { clearTimeout(timer); if (now.kind === 'good') timer = setTimeout(close, 4500) }
+  node.onpointerenter = () => clearTimeout(timer)
+  node.onpointerleave = wait
+
+  function set(next) {
+    restack(() => {
+      // Only what changed, or a screen reader starts over at every percent.
+      for (const [part, value] of [[title, next.title], [text, next.text], [share, next.share]]) {
+        if (part.textContent !== String(value || '')) part.textContent = value || ''
+      }
+      node.style.setProperty('--done', next.done ?? 1)
+      node.classList.toggle('known', next.done != null)
+      if (next.kind === now.kind) return
+      node.classList.remove(now.kind)
+      node.classList.add(next.kind)
+      badge.replaceChildren(icon(next.icon ?? BADGES[next.kind]))
+      if (now.kind) badge.animate({ scale: [.6, 1] }, spring(500))
+    })
+    if (!now.kind) enter()
+    if (next.kind !== now.kind) {
+      // New work clears what's finished. Errors stay, but only the last three.
+      const old = next.kind === 'busy' ? box.querySelectorAll('.good') : [...box.querySelectorAll('.bad:not([inert])')].slice(0, -3)
+      for (const n of old) $('button', n).click()
+    }
+    now = next
+    wait()
+  }
+  function enter() {
+    restack(() => box.append(node))
+    if ($('dialog[open]')) { box.hidePopover(); box.showPopover() } // a dialog covers it, unless it opens later
+    node.animate({ opacity: [0, 1], translate: ['0 28px', '0 0'], scale: [.96, 1] }, spring(520))
+  }
+  function close() {
+    clearTimeout(timer)
+    node.inert = true
+    node.animate({ opacity: 0, translate: '0 14px', scale: .97 }, { duration: calm.matches ? 0 : 170, easing: 'ease-in', fill: 'forwards' })
+      .finished.then(() => restack(() => node.remove()))
+  }
+  return { set, close }
+}
+const oops = e => notice().set({ kind: 'bad', title: String(e) })
+const spring = ms => ({ duration: calm.matches ? 0 : ms, easing: SPRING })
+
+/** Makes a change to the messages and glides the others to their new places. */
+function restack(change) {
+  const before = [...$('#notices').children].map(n => [n, n.getBoundingClientRect().bottom])
+  change()
+  for (const [n, y] of before) {
+    const by = y - n.getBoundingClientRect().bottom
+    if (n.isConnected && by) n.animate({ translate: [`0 ${by}px`, '0 0'] }, spring(420))
+  }
 }
 
 // ---------------------------------------------------------------- sheets
@@ -336,19 +415,21 @@ async function remove(m) {
   try {
     await invoke('remove', { game: view.game, rel: m.rel, enabled: m.enabled })
     $('#sheet').close()
-    toast(`${m.label} is in the trash`)
+    notice().set({ kind: 'good', icon: 'trash', title: `${m.label} is in the trash` })
     await load()
-  } catch (e) { toast(e) }
+  } catch (e) { oops(e) }
 }
 
 /** Shows the question sheet. Resolves with whatever `done` is called with, or null when closed. */
-function question(build) {
+async function question(build) {
   const sheet = $('#ask')
+  while (sheet.open) await new Promise(r => sheet.addEventListener('close', r, { once: true })) // one at a time
   return new Promise(resolve => {
     let answer = null
     sheet.onclose = () => resolve(answer)
     sheet.replaceChildren(...build(v => { answer = v; sheet.close() }))
     sheet.showModal()
+    $('[autofocus]', sheet)?.focus() // WebKit picks the first button
   })
 }
 
@@ -376,11 +457,17 @@ function askWhere({ kind, files, options }) {
   })
 }
 
-const askReplace = conflicts => question(done => [
-  el('h2', {}, conflicts.length === 1 ? 'You already have this one' : `You already have ${conflicts.length} of these`),
-  el('p', {}, `${some(conflicts)}. The old version goes to the trash.`),
-  el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Keep the old one'), el('button.main', { autofocus: true, onclick: () => done(true) }, 'Replace')),
-])
+function askReplace(id, conflicts) {
+  const { mods } = games.find(g => g.id === id)
+  const old = new Set(conflicts.map(c => mods.find(m => m.rel === c || c.startsWith(m.rel + '/') || m.rel.startsWith(c + '/')) ?? { label: c }))
+  const one = old.size === 1
+  return question(done => [
+    el('h2', {}, one ? 'You already have this one' : `You already have ${old.size} of these`),
+    el('div.rows', {}, [...old].map(m => el('div.row', {}, el('span', {}, el('b', { title: m.label }, m.label), el('small', {}, m.rel ? facts(m) : ''))))),
+    el('p', {}, `Replacing moves the old ${one ? 'version' : 'versions'} to the trash.`),
+    el('footer', {}, el('button.quiet', { onclick: () => done(null) }, `Keep the old ${one ? 'one' : 'ones'}`), el('button.main', { autofocus: true, onclick: () => done(true) }, 'Replace')),
+  ])
+}
 
 async function addSheet() {
   const g = current()
@@ -418,6 +505,13 @@ function menu() {
 
 // ---------------------------------------------------------------- updates
 
+/** Says so when an update has just been installed. */
+async function sayUpdated() {
+  const version = await window.__TAURI__.app.getVersion()
+  if (localStorage.version && localStorage.version !== version) notice().set({ kind: 'good', title: `Baffle is now ${version}` })
+  localStorage.version = version
+}
+
 async function offerUpdate() {
   const version = await invoke('find_update')
   if (!version) return
@@ -427,14 +521,17 @@ async function offerUpdate() {
   button.animate({ opacity: [0, 1], translate: ['0 -14px', '0 0'], scale: [.9, 1] }, { duration: 600, easing: SPRING })
   button.onclick = async () => {
     button.disabled = true
-    const working = toast(`Downloading Baffle ${version}`, { busy: true })
+    const job = notice()
+    const tell = p => job.set(p < 100
+      ? { kind: 'busy', icon: 'steam', title: `Downloading Baffle ${version}`, text: 'Baffle restarts when it has finished', share: `${p}%`, done: p / 100 }
+      : { kind: 'busy', icon: 'steam', title: `Installing Baffle ${version}`, text: 'Restarting in a moment', done: 1 })
     const progress = new window.__TAURI__.core.Channel()
-    progress.onmessage = p => working.say(p < 100 ? `Downloading Baffle ${version}, ${p}%` : `Restarting into Baffle ${version}`)
+    progress.onmessage = tell
+    tell(0)
     try {
       await invoke('install_update', { progress }) // restarts the app when it works
     } catch (e) {
-      working.close()
-      toast(e)
+      job.set({ kind: 'bad', title: `Baffle ${version} didn't install`, text: String(e) })
       button.disabled = false
     }
   }
@@ -469,10 +566,12 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
   if (payload.type === 'drop') install(payload.paths)
 })
 
-await load().catch(e => toast(e))
+$('#notices').showPopover()
+await load().catch(e => oops(e))
 $('#games').append(...games.map(g => el('button', { 'data-id': g.id, onclick: () => show(g.id) }, g.name)))
 $('#art').append(...games.map((g, i) => el('img', { alt: '', 'data-game': g.id, style: `--from: ${i ? 5 : -5}%`, onerror() { this.remove() }, src: convertFileSrc(`hero/${g.id}`, 'art') })))
 $('#drop b').textContent = 'Drop to install'
 await document.fonts.ready
 render({ entrance: true })
+sayUpdated()
 offerUpdate().catch(console.warn) // offline is fine

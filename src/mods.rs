@@ -665,7 +665,8 @@ fn bsdtar(args: &[&OsStr]) -> R<String> {
     let out = cmd.output().map_err(|e| format!("can't run {} ({e})", exe.display()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err.lines().next().unwrap_or("unknown error").to_owned());
+        let line = err.lines().next().unwrap_or("unknown error"); // "bsdtar: Error opening archive: the reason"
+        return Err(line.split_once(": ").map_or(line, |(_, l)| l).trim_start_matches("Error opening archive: ").to_owned());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
