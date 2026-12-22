@@ -29,7 +29,8 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf libarchive-tools xdg-utils
 
       - run: rustup update stable && rustup default stable
-      - run: cargo test --locked
+      # In release mode, so the build below reuses it.
+      - run: cargo test --locked --release
 
       # Pinned, because it gets the signing key.
       - uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
