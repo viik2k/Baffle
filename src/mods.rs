@@ -623,6 +623,33 @@ fn unit(rel: &Path) -> String {
     parts[..depth.min(parts.len())].join("/")
 }
 
+/// A program of the system's own. An AppImage points LD_LIBRARY_PATH, PYTHONHOME and more into
+/// itself, which breaks other programs: Steam started that way passes it on to Proton.
+pub fn system_command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    if let Some(appdir) = std::env::var("APPDIR").ok().filter(|_| cfg!(target_os = "linux")) {
+        for (key, value) in std::env::vars_os() {
+            let Some(value) = value.to_str().filter(|v| v.contains(&appdir)) else { continue };
+            match outside(value, &appdir) {
+                Some(rest) => cmd.env(key, rest),
+                None => cmd.env_remove(key),
+            };
+        }
+        for key in ["APPDIR", "APPIMAGE", "ARGV0", "OWD", "GTK_THEME"] {
+            cmd.env_remove(key);
+        }
+        cmd.current_dir("/"); // not inside the image, which goes away when we quit
+    }
+    cmd.env_remove("__NV_DISABLE_EXPLICIT_SYNC"); // ours, see main()
+    cmd
+}
+
+/// The parts of a `:` separated list that aren't in `dir`.
+fn outside(list: &str, dir: &str) -> Option<String> {
+    let rest: Vec<_> = list.split(':').filter(|p| !p.is_empty() && !p.starts_with(dir)).collect();
+    (!rest.is_empty()).then(|| rest.join(":"))
+}
+
 /// Reads zip, rar and 7z. Plain GNU tar can't. Windows ships bsdtar as System32\tar.exe.
 fn bsdtar(args: &[&OsStr]) -> R<String> {
     let exe = if cfg!(windows) {
@@ -630,7 +657,7 @@ fn bsdtar(args: &[&OsStr]) -> R<String> {
     } else {
         PathBuf::from("bsdtar")
     };
-    let mut cmd = Command::new(&exe);
+    let mut cmd = system_command(&exe);
     // A passphrase that is always wrong stops it from asking for one on the terminal.
     cmd.args(["--passphrase", "-"]).args(args).stdin(Stdio::null());
     #[cfg(windows)]

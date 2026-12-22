@@ -216,19 +216,35 @@ fn pick_folder(window: Window, game: &str, reset: bool) -> R<bool> {
 #[tauri::command(async)]
 fn open(app: AppHandle, game: &str, what: &str, enabled: bool) -> R<()> {
     let g = self::game(game)?;
-    let url = |u: String| app.opener().open_url(u, None::<&str>);
     match what {
-        "play" => url(format!("steam://rungameid/{}", g.appid)),
-        "store" => url(format!("steam://install/{}", g.appid)),
-        "site" => url(g.site.into()),
+        "play" => launch(&app, &format!("steam://rungameid/{}", g.appid)),
+        "store" => launch(&app, &format!("steam://install/{}", g.appid)),
+        "site" => launch(&app, g.site),
         "folder" => {
             let dir = need_mods(&app, game)?;
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            app.opener().open_path(dir.to_string_lossy(), None::<&str>)
+            launch(&app, &dir.to_string_lossy())
         }
-        rel => app.opener().reveal_item_in_dir(mods::locate(&need_mods(&app, game)?, rel, enabled)?),
+        rel => {
+            let path = mods::locate(&need_mods(&app, game)?, rel, enabled)?;
+            app.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
+        }
     }
-    .map_err(|e| e.to_string())
+}
+
+/// Opens a link or folder with whatever the system uses for it.
+#[cfg(target_os = "linux")]
+fn launch(_app: &AppHandle, target: &str) -> R<()> {
+    // Not the opener plugin: it would pass the AppImage's environment on.
+    let mut child = mods::system_command(Path::new("xdg-open")).arg(target).spawn().map_err(|e| format!("Couldn't run xdg-open: {e}"))?;
+    // This lasts as long as Steam does, if this is what started it.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn launch(app: &AppHandle, target: &str) -> R<()> {
+    if target.contains("://") { app.opener().open_url(target, None::<&str>) } else { app.opener().open_path(target, None::<&str>) }
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------- updates

@@ -164,6 +164,13 @@ fn unrelated_archives_are_refused() {
 }
 
 #[test]
+fn system_programs_dont_see_the_appimage() {
+    let dir = "/tmp/.mount_x";
+    assert_eq!(outside("/tmp/.mount_x/usr/bin/:/usr/bin::/bin", dir).as_deref(), Some("/usr/bin:/bin"));
+    assert_eq!(outside("/tmp/.mount_x/usr/", dir), None);
+}
+
+#[test]
 fn ini() {
     let text = "[a]\nname=no\n[Info]\nname = Assen ; note\n[ui]\npic=x.tga";
     assert_eq!(ini_get(text, "info", "name").as_deref(), Some("Assen"));
