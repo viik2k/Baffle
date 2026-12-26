@@ -17,6 +17,7 @@ use zip::ZipArchive;
 
 mod detect;
 pub mod game;
+pub mod import;
 pub mod sync;
 
 pub type R<T> = Result<T, String>;
@@ -144,7 +145,7 @@ fn scan(base: &Path, dir: &Path, cat: &'static str, depth: usize, enabled: bool,
             }
         } else if has_ext(&path, "pnt") {
             out.push(item(base, &path, "paints", enabled));
-        } else if has_ext(&path, "pkz") || (groups && depth == 1 && !is_doc(&path)) {
+        } else if has_ext(&path, "pkz") || (groups && depth == 1 && !is_doc(&path) && !import::is_parked(&path)) {
             out.push(item(base, &path, cat, enabled));
         }
     }
@@ -158,7 +159,8 @@ fn paints(base: &Path, dir: &Path, enabled: bool, out: &mut Vec<Item>) {
 
 /// A folder is a mod when the game's own files sit directly in it, otherwise it only groups mods.
 fn is_mod_dir(dir: &Path, cat: &str) -> bool {
-    children(dir).iter().filter(|p| !p.is_dir()).any(|p| match cat {
+    // One that another manager switched off, "Foo.pkz.disabled", says nothing about its folder.
+    children(dir).iter().filter(|p| !p.is_dir() && !import::is_parked(p)).any(|p| match cat {
         "tracks" => has_ext(p, "map"),
         _ => !has_ext(p, "pkz") && !has_ext(p, "pnt") && !is_doc(p),
     })
@@ -727,11 +729,26 @@ fn paint_targets(mods: &Path, stock: Option<&Path>) -> Vec<String> {
 #[derive(Serialize)]
 pub struct Candidate { pub path: PathBuf, pub name: String, pub size: u64, pub added: u64 }
 
-/// Archives in these folders (and one folder down) that hold files for these games, newest first.
-pub fn candidates(folders: &[PathBuf]) -> Vec<Candidate> {
+/// Whether it's a file to install: a package, a paint, a plugin, or an archive with those in it.
+fn is_download(p: &Path) -> bool {
     /// What was in an archive the last time, by path, size and time. Reading a long list of big
     /// ones takes a while.
     static SEEN: Mutex<BTreeMap<(PathBuf, (u64, u64)), bool>> = Mutex::new(BTreeMap::new());
+    if !detect::any_ext(p, &detect::ARCHIVES) {
+        return detect::any_ext(p, &["pkz", "pnt", "dlo", "dli"]);
+    }
+    let Ok(stamp) = sync::stamp(p) else { return false };
+    let key = (p.to_path_buf(), stamp);
+    let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied();
+    seen.unwrap_or_else(|| {
+        let ok = bsdtar(&["-tf".as_ref(), p.as_os_str()]).is_ok_and(|names| detect::looks_like_mod(&names));
+        SEEN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, ok);
+        ok
+    })
+}
+
+/// Archives in these folders (and one folder down) that hold files for these games, newest first.
+pub fn candidates(folders: &[PathBuf]) -> Vec<Candidate> {
     let mut paths = BTreeSet::new();
     for folder in folders {
         let tops = children(folder);
@@ -740,18 +757,9 @@ pub fn candidates(folders: &[PathBuf]) -> Vec<Candidate> {
     }
     let mut out: Vec<_> = paths.into_iter()
         .filter_map(|p| {
-            let archive = detect::any_ext(&p, &detect::ARCHIVES);
-            if !(archive || detect::any_ext(&p, &["pkz", "pnt", "dlo", "dli"])) { return None }
-            let m = p.metadata().ok().filter(|m| m.is_file())?;
-            let key = (p.clone(), sync::stamp(&p).ok()?);
-            let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied();
-            let ok = !archive || seen.unwrap_or_else(|| {
-                let ok = bsdtar(&["-tf".as_ref(), p.as_os_str()]).is_ok_and(|names| detect::looks_like_mod(&names));
-                SEEN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, ok);
-                ok
-            });
+            let m = p.metadata().ok().filter(|m| m.is_file() && is_download(&p))?;
             let added = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-            ok.then(|| Candidate { name: file_name(&p), size: m.len(), added, path: p })
+            Some(Candidate { name: file_name(&p), size: m.len(), added, path: p })
         })
         .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.added));

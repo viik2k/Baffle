@@ -6,11 +6,13 @@ mod mods;
 #[cfg(target_os = "linux")]
 mod shortcuts;
 
+use mods::import::{self, Found, Imported, Target};
 use mods::{Answers, Candidate, Item, Outcome, R, busy, ini_get};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::http::{Response, header};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, WebviewWindow, Window};
@@ -253,6 +255,59 @@ fn cards(media: &Path) -> Vec<PathBuf> {
     tops.iter().flat_map(|t| below(t)).chain(tops.iter().cloned()).flat_map(|d| [d.join("Downloads"), d]).filter(|d| d.is_dir()).collect()
 }
 
+/// Disks other than the one everything is on, where they get mounted.
+fn drives() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        return ('C'..='Z').map(|c| PathBuf::from(format!("{c}:\\"))).filter(|d| d.is_dir()).collect();
+    }
+    let below = |d: &PathBuf| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect::<Vec<_>>();
+    let media: Vec<_> = ["/mnt", "/media", "/run/media"].map(PathBuf::from).into();
+    let tops: Vec<_> = media.iter().flat_map(below).collect();
+    media.into_iter().chain(tops.iter().flat_map(below)).chain(tops.iter().cloned()).collect()
+}
+
+fn targets(app: &AppHandle) -> Vec<Target> {
+    GAMES.iter().map(|g| Target { id: g.id, name: g.name, exe: g.exe, mods: mods_dir(app, g), stock: install_dir(app, g) }).collect()
+}
+
+/// Mods in other places on this computer.
+#[tauri::command(async)]
+fn find_imports(app: AppHandle) -> Vec<Found> {
+    import::find(&targets(&app), &app.path().home_dir().unwrap_or_default(), &libraries(&app), &drives())
+}
+
+/// Mods in a folder the user chooses. None if they cancelled.
+#[tauri::command(async)]
+fn pick_import(window: Window, game: &str) -> R<Option<Vec<Found>>> {
+    let Some(dir) = window.dialog().file().set_parent(&window).blocking_pick_folder() else { return Ok(None) };
+    import::look(&targets(window.app_handle()), game, &dir.into_path().map_err(|e| e.to_string())?).map(Some)
+}
+
+static STOP_IMPORT: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command(async)]
+fn stop_import() {
+    STOP_IMPORT.store(true, Ordering::Relaxed);
+}
+
+#[derive(Serialize)]
+struct Copying { name: String, done: u64, total: u64 }
+
+/// Brings in what `find_imports` or `pick_import` found in `paths`.
+#[tauri::command(async)]
+fn import_mods(app: AppHandle, game: &str, paths: Vec<PathBuf>, progress: Channel<Copying>) -> R<Imported> {
+    let stock = install_dir(&app, self::game(game)?);
+    if let Some(stock) = stock.filter(|s| paths == [s.join("plugins")]) {
+        let _lock = busy();
+        return Ok(import::plugins(&stock));
+    }
+    STOP_IMPORT.store(false, Ordering::Relaxed);
+    import::run(&need_mods(&app, game)?, &paths, &|name, done, total| {
+        let _ = progress.send(Copying { name: name.to_owned(), done, total });
+        !STOP_IMPORT.load(Ordering::Relaxed)
+    })
+}
+
 #[tauri::command(async)]
 fn pick_files(window: Window) -> Vec<PathBuf> {
     let files = window.dialog().file().set_parent(&window)
@@ -440,7 +495,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            status, set_enabled, set_all, remove, restore, install, forget_unpacked, downloads, pick_files, pick_folder, open, find_update, install_update,
+            status, set_enabled, set_all, remove, restore, install, forget_unpacked, downloads, find_imports, pick_import, import_mods, stop_import, pick_files, pick_folder, open, find_update, install_update,
             devices::devices, devices::set_hosting, devices::set_by_hand, devices::forget, devices::find_hosts, devices::pair,
             devices::pair_answer, devices::sync, devices::stop_sync, devices::add_to_steam
         ])

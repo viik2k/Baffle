@@ -163,7 +163,8 @@ function empty(g) {
       pick, el('button.main', { onclick: () => open('store') }, 'Install with Steam'))
   }
   if (view.find) return say('No match', `Nothing called “${view.find}” in ${view.cat === 'all' ? 'your mods' : CATS[view.cat].toLowerCase()}.`)
-  return say('No mods yet', me.game_mode ? 'Download some in Desktop Mode, then press Add mods.' : 'Drop a mod anywhere in this window, zipped or not.', el('button.main', { onclick: addSheet }, 'Add mods'))
+  return say('No mods yet', me.game_mode ? 'Download some in Desktop Mode, then press Add mods.' : 'Drop a mod anywhere in this window, zipped or not. If you have mods somewhere else already, import them.',
+    el('button', { onclick: () => importSheet() }, 'Import mods'), el('button.main', { onclick: addSheet }, 'Add mods'))
 }
 
 /** Everything around the list: game art, tabs, counts, the Play button. */
@@ -375,15 +376,15 @@ async function pickFolder(reset, own = false, game = view.game) {
 
 const WAITING = 'Waiting for your answer'
 let run = null // the install that's going. Files added meanwhile join it.
-function install(paths) {
-  const game = current()
+/** With `keep`, a file with mods that are here already is left out instead of asked about. */
+function install(paths, game = current(), keep = false) {
   if (!game.folder) return notice().set({ kind: 'bad', title: `${game.name} has no mods folder yet`, text: 'Start the game once so it can make one.' })
-  const files = paths.map(path => ({ game, path: path.path ?? path, id: path.id }))
+  const files = paths.map(path => ({ game, keep, path: path.path ?? path, id: path.id }))
   if (run) { run.files.push(...files); run.tell() } else if (files.length) installAll(files)
 }
 
 async function installAll(files) {
-  const job = notice(), added = new Set(), names = [], errors = []
+  const job = notice(), added = new Set(), names = [], errors = [], had = []
   let n = 0, title = 'Installing', replaced = 0, launch
   const notes = []
   const name = () => files[n].path.split(/[\\/]/).pop()
@@ -393,6 +394,7 @@ async function installAll(files) {
     try {
       const out = await installOne(files[n], tell)
       if (!out) continue // they chose not to
+      if (out.had) { had.push(name()); continue }
       names.push(name())
       replaced += out.replaced
       if (out.note) notes.push(out.note)
@@ -409,6 +411,7 @@ async function installAll(files) {
   }
   run = null
 
+  if (had.length) notes.push(`Left out ${some(had)}, with mods you have already`)
   if (names.length) {
     const paints = [...added].filter(m => m.category === 'paints'), mods = [...added].filter(m => m.category !== 'paints')
     const main = mods.length ? mods : paints, only = main.length === 1 && main[0]
@@ -418,19 +421,21 @@ async function installAll(files) {
     job.set({ kind: 'good', slow: notes.length > 0, title: `${replaced === names.length ? 'Replaced' : 'Installed'} ${what}`, text })
   }
   if (errors.length) (names.length ? notice() : job).set({ kind: 'bad', title: `${errors.length === 1 ? 'One file' : `${errors.length} files`} didn't install`, text: errors.join('\n') })
-  else if (!names.length) job.close()
+  else if (!names.length) had.length ? job.set({ kind: 'good', slow: true, title: 'Nothing new to install', text: notes.join('\n') }) : job.close()
   lookForNew()
   autoSync(true)
   if (launch) askLaunch(launch)
 }
 
 /** Resolves with what the backend did, or null if a question was cancelled. */
-async function installOne({ game, path }, tell) {
+async function installOne({ game, path, keep }, tell) {
   const answers = { variants: [] }
   for (;;) {
     tell(answers.replace ? 'Replacing' : 'Installing')
     const out = await invoke('install', { game: game.id, path, answers })
     if (!out.ask && !out.conflicts.length) return { ...out, replaced: !!answers.replace }
+    if (keep && !out.ask) { invoke('forget_unpacked'); return { had: true } }
+    if (out.ask?.kind === 'package' && run.same) { answers.package = run.same; continue }
     tell(WAITING)
     const kind = out.ask?.kind ?? 'replace'
     const ask = { replace: () => askReplace(game.id, out.conflicts), variant: () => askVariant(out.ask), game: () => askGame(game) }[kind] ?? (() => askWhere(out.ask, game))
@@ -583,9 +588,10 @@ const PLACES = {
 }
 
 /** A list to choose one of. `rows` are [value, title, text]. */
-function choose({ title, text, rows, ok, extra }) {
+function choose({ title, text, rows, ok, extra, more }) {
   return question(done => {
-    const go = el('button.main', { disabled: true, onclick: () => done($('input:checked', list)?.value) }, ok)
+    const go = el('button.main', { disabled: true, onclick() { const to = $('input:checked', list)?.value; if (all.checked) more.then(to); done(to) } }, ok)
+    const all = el('input', { type: 'checkbox', role: 'switch' })
     const list = el('div.rows', { onchange: () => go.disabled = false }, rows.map(([value, name, about]) =>
       el('label.row', {}, el('input', { type: 'radio', name: 'to', value }), el('span', {}, el('b', {}, name), about && el('small', {}, about)))))
     const find = el('input', { type: 'search', placeholder: 'Search', ariaLabel: 'Search', oninput() {
@@ -594,6 +600,7 @@ function choose({ title, text, rows, ok, extra }) {
     return [
       el('h2', {}, title), el('p', {}, text),
       rows.length > 12 && el('label.field', {}, icon('find'), find), list,
+      more && el('label.state', {}, more.text, el('span.switch', {}, all)),
       el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Cancel'), extra?.(done), rows.length > 0 && go),
     ].filter(Boolean)
   })
@@ -614,6 +621,7 @@ function askWhere({ kind, files, options, skip }, game) {
       : kind === 'place' ? `Baffle doesn't recognise ${some(files)}. The page you got it from should say which ${game.name} folder it goes in.`
       : `${some(files)} doesn't say. The page you got it from should.`,
     rows, ok: 'Install here',
+    more: kind === 'package' && run?.files.length > 1 && { text: 'Same for the others that don\'t say', then: to => { run.same = to } },
     extra: done => skip && el('button', { onclick: () => done('') }, 'Leave it out'),
   })
 }
@@ -707,6 +715,102 @@ async function addSheet() {
   if (files) install(files)
 }
 
+// ---------------------------------------------------------------- importing
+
+/** What came along from other places, to choose from. `first` is when Baffle is new on this device. */
+async function importSheet(first = false) {
+  if (importing) return notice().set({ kind: 'bad', title: 'Baffle is importing already' })
+  const found = [], rows = el('div.rows', {}, el('p.row', {}, `Looking for mods on this ${here()}`))
+  const go = el('button.main', { onclick: () => finish(found.filter(f => f.on)) })
+  let finish
+  const nameOf = id => games.find(g => g.id === id).name
+  const draw = () => {
+    const n = found.reduce((sum, f) => sum + (f.on ? f.mods : 0), 0)
+    go.disabled = !n
+    go.textContent = n ? `Import ${n}` : 'Import'
+  }
+  const add = (more, chosen) => {
+    for (const f of more) {
+      const same = found.findIndex(o => String(o.paths) === String(f.paths))
+      if (same >= 0) found.splice(same, 1)
+      const ready = games.find(g => g.id === f.game).folder
+      found.push(Object.assign(f, { on: !!ready && f.mods > 0 && (chosen || f.likely), ready }))
+    }
+    rows.replaceChildren(...found.map(f => {
+      const facts = [nameOf(f.game), plural(f.mods, f.loose ? 'download' : 'mod'), size(f.size), f.had > 0 && `${f.had} here already`, f.moves && 'moved, not copied']
+      return el('label.row', {}, el('input', { type: 'checkbox', checked: f.on, disabled: !f.ready || !f.mods, onchange() { f.on = this.checked; draw() } }),
+        el('span', {}, el('b', { title: f.label }, f.label), el('small', {}, facts.filter(Boolean).join(' · ')),
+          el('small', { title: f.paths.join('\n') }, f.ready ? f.paths[0] + (f.paths.length > 1 ? ` and ${f.paths.length - 1} more` : '') : `Play ${nameOf(f.game)} once first, so it can make its mods folder`)))
+    }))
+    if (!found.length) rows.replaceChildren(el('p.row', {}, me.game_mode ? 'Nothing found.' : `Nothing new found on this ${here()}. Choose the folder your mods are in, or the files you downloaded.`))
+    draw()
+  }
+  const pick = async () => {
+    try {
+      const more = await invoke('pick_import', { game: view.game })
+      if (!more) return
+      add(more, true)
+      if (!more.some(f => f.mods)) notice().set({ kind: 'good', title: 'You have all of those already' })
+    } catch (e) { oops(e) }
+  }
+  const pickFiles = async () => { const files = await invoke('pick_files'); if (files.length) { finish(null); install(files) } }
+  const inUse = games.filter(g => g.mods.length).map(g => `${plural(g.mods.length, 'mod')} for ${g.name}`).join(' and ')
+  const chosen = question(done => {
+    finish = done
+    draw()
+    return [
+      el('h2', {}, first ? 'Welcome to Baffle' : 'Import mods'),
+      first && inUse && el('p', {}, `Your ${inUse} are here already, because Baffle uses the game's own mods folder.`),
+      el('p', {}, 'Bring in mods from another mod manager, another copy of the game, another drive or a backup. What you have already is left alone.'),
+      rows,
+      !me.game_mode && el('div.pair', {}, el('button', { onclick: pick }, icon('folder'), 'Choose a folder'), el('button', { onclick: pickFiles }, icon('misc'), 'Choose files')),
+      el('footer', {}, el('button.quiet', { onclick: () => done(null) }, first ? 'Not now' : 'Close'), go),
+    ].filter(Boolean)
+  })
+  invoke('find_imports').then(all => { add(all); if (!go.disabled) go.focus() }, oops)
+  const wanted = await chosen
+  if (wanted?.length) importAll(wanted)
+}
+
+let importing = false
+async function importAll(wanted) {
+  const folders = wanted.filter(f => !f.loose), out = { got: 0, had: 0, kept: [], errors: [] }
+  if (folders.length) {
+    const job = notice(), total = folders.reduce((sum, f) => sum + f.size, 0) || 1
+    let before = 0, stopped = false, over = false
+    const stop = () => { stopped = true; invoke('stop_import') }
+    const tell = (name, done) => {
+      if (over) return
+      if (stopped) stop() // it was between two of them
+      job.set({ kind: 'busy', icon: 'misc', title: stopped ? 'Stopping' : 'Importing mods', text: name, share: `${Math.floor((before + done) / total * 100)}%`, done: (before + done) / total, stop })
+    }
+    importing = true
+    for (const f of folders) {
+      if (stopped) break
+      tell(f.label, 0)
+      const progress = new window.__TAURI__.core.Channel()
+      progress.onmessage = p => tell(p.name, p.done)
+      try {
+        const one = await invoke('import_mods', { game: f.game, paths: f.paths, progress })
+        out.got += one.got
+        out.had += one.had
+        out.kept.push(...one.kept)
+        out.errors.push(...one.errors)
+      } catch (e) { out.errors.push(String(e)) }
+      before += f.size
+    }
+    over = true
+    importing = false
+    if (folders.every(f => f.game === folders[0].game)) show(folders[0].game)
+    await load().catch(oops)
+    const text = [out.had && `${plural(out.had, 'mod')} ${out.had === 1 ? 'was' : 'were'} here already`, out.kept.length && `You have another version of ${some(out.kept)}, which stayed`, stopped && 'Stopped. Import again for the rest.'].filter(Boolean).join('\n')
+    if (out.got || !out.errors.length) job.set({ kind: 'good', slow: !!text, title: out.got ? `Imported ${plural(out.got, 'mod')}` : 'Nothing was imported', text })
+    if (out.errors.length) (out.got ? notice() : job).set({ kind: 'bad', title: 'Not everything came over', text: out.errors.join('\n') })
+  }
+  for (const f of wanted.filter(f => f.loose)) install(f.paths, games.find(g => g.id === f.game), true)
+  autoSync(true)
+}
+
 function menu() {
   const g = current()
   const item = (text, run) => el('button', { onclick() { $('#menu').hidePopover(); run() } }, text)
@@ -718,6 +822,7 @@ function menu() {
   $('#menu').replaceChildren(...[
     ...setsOf(g.id).slice(0, 6).map(s => item(`Use “${s.name}”`, () => useSet(s))),
     g.mods.length > 0 && item('Mod sets', setsSheet),
+    item('Import mods', () => importSheet()),
     all(false), all(true),
     g.folder && item('Open mods folder', () => open('folder')),
     item('Change mods folder', () => pickFolder(false)),
@@ -847,7 +952,7 @@ function tally(games, host) {
 let syncing = false, synced = 0
 /** Quietly means by itself: it only shows up when there is something to copy. */
 async function sync(quiet = false) {
-  if (syncing || run || !me.host) return
+  if (syncing || run || importing || !me.host) return
   syncing = true
   trouble = ''
   const host = me.host.name, stop = () => invoke('stop_sync')
@@ -1082,6 +1187,7 @@ $('#art').append(...games.map((g, i) => el('img', { alt: '', 'data-game': g.id, 
 $('#drop b').textContent = 'Drop to install'
 await document.fonts.ready
 render({ entrance: true })
+if (!localStorage.version) importSheet(true)
 sayUpdated()
 autoSync()
 lookForNew()

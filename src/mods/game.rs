@@ -66,7 +66,7 @@ fn placed(rel: &str, path: &Path) -> Placed {
 }
 
 /// Whether a file that's in the way came with the game.
-fn is_stock(rel: &str) -> bool {
+pub fn is_stock(rel: &str) -> bool {
     match rel.to_lowercase().strip_prefix("plugins/") {
         Some(name) => OWN_PLUGINS.contains(&name),
         None => true,

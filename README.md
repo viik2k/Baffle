@@ -7,6 +7,7 @@ Mod manager for GP Bikes and MX Bikes, on Linux (Steam/Proton), Steam Deck and W
 ![GP Bikes mods in Baffle](docs/gp-bikes.png)
 
 - **Install** any mod: drop it on the window, or press Add mods. Bikes, tracks, paints, gear, plugins, ReShade, menus and sounds, zipped or not, and packs of several archives in one. Baffle works out what it is, and asks when it can't tell.
+- **Import** the mods you have already, from other mod managers, another copy of the game, a Windows disk or a backup. See [below](#coming-from-somewhere-else).
 - **Switch mods off** without deleting them. Their files move to `mods.disabled`, next to `mods`, which the game doesn't read. Plugins and other mods in the game's own folder can be switched off too, and the game's own files they replaced come back.
 - **Switch many at once.** Filter or search, then press ⋯ and switch off everything in the list. Undo puts each mod back how it was.
 - **Mod sets.** Save what's on as "Race night" or "MX practice", then switch between them from the ⋯ menu. Mods you add later stay how they are.
@@ -40,6 +41,20 @@ Chrome saves the file with `.download` at the end; rename it to end in `.desktop
     curl -fsSL https://github.com/viik2k/Baffle/releases/latest/download/install-steam-deck.sh | bash
 
 In Game Mode Baffle fills the screen and works with the controller: A opens, B goes back, X switches a mod on or off, Y searches, LB and RB change the game, LT and RT the filter, the View button adds mods. Add mods lists what's in Downloads, on the desktop and on the SD card, and installs everything new at once. Start each game once first, so it can make its mods folder.
+
+## Coming from somewhere else
+
+Mods in the game's own mods folder are in the list right away, whoever put them there. For the rest, Baffle looks around the first time it starts, and later when you choose *Import mods* in the ⋯ menu. You choose what comes along. It finds:
+
+- What other mod managers switched off: CoreMX's own folder, and mods renamed to `.disabled` or `.off`, which MX Bikes Mod Manager for Linux does and people do by hand. Plugins too. These move to where Baffle keeps them, and stay off.
+- Other folders with mods, in or next to the mods folder.
+- Other copies of the game: in Steam, Heroic, Lutris, Bottles, Faugus, PlayOnLinux, CrossOver or plain Wine, in another Documents folder or OneDrive, and on other drives, like the Windows you came from.
+
+For anything else, choose the folder. It can be a backup, a USB stick, a mod manager that keeps a folder for each mod, or a pile of downloads.
+
+- Mods from elsewhere are copied, so the old place stays how it was. They're on or off like they were there.
+- A mod you have already is left alone, also when the other one is a different version.
+- Plugins in another copy of the game don't come along, because some need more than their own file. Install those again.
 
 ## Sync two devices
 
@@ -78,6 +93,7 @@ Needs Rust and `bsdtar`. On Linux also the WebKitGTK 4.1 development package. A 
 - `src/mods/detect.rs`: works out what's in an archive and where it goes.
 - `src/mods/game.rs`: plugins and other mods in the game's own folder.
 - `src/main.rs`: finds the games, updates, and the commands the UI calls.
+- `src/mods/import.rs`: finds mods in other places and brings them in.
 - `src/mods/sync.rs`: compares the mods of two devices and puts what arrives in place.
 - `src/link.rs`: finding, pairing with and talking to the other device.
 - `src/devices.rs`: remembers devices, spots a Steam Deck, and the commands for both.
