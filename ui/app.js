@@ -128,7 +128,9 @@ function render({ entrance = false } = {}) {
       view.cat === 'all' && el('h2', {}, title, el('small', {}, String(mods.length))),
       el('div.grid' + (cat === 'tracks' ? '.tracks' : ''), {}, mods.map(card)))
   }).filter(Boolean)
+  const focused = document.activeElement
   $('#list').replaceChildren(...(sections.length ? sections : [empty(g)]))
+  if (focused.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true })
   move(before, entrance)
   chrome(g)
 }
@@ -174,7 +176,7 @@ function chrome(g) {
   const total = g.mods.reduce((n, m) => n + (m.category === 'paints' ? 0 : m.size), 0)
   $('#summary').textContent = !g.mods.length ? '' : [
     `${g.mods.length} mod${g.mods.length === 1 ? '' : 's'}`, g.mods.length && size(total), off && `${off} off`,
-  ].filter(Boolean).join(', ') + (g.installed ? '' : `. ${g.name} itself isn't installed on this PC.`)
+  ].filter(Boolean).join(', ') + (g.installed ? '' : `. ${g.name} itself isn't installed on this ${here()}.`)
 
   const play = $('#play')
   play.replaceChildren(icon(g.installed ? 'play' : 'steam'), g.installed ? 'Play' : 'Install game')
@@ -301,6 +303,7 @@ async function installAll(files) {
   }
   if (errors.length) (names.length ? notice() : job).set({ kind: 'bad', title: `${errors.length === 1 ? 'One file' : `${errors.length} files`} didn't install`, text: errors.join('\n') })
   else if (!names.length) job.close()
+  autoSync(true)
 }
 
 /** Resolves with what the backend did, or null if a question was cancelled. */
@@ -325,10 +328,11 @@ const BADGES = { good: 'check', bad: 'alert' }
  * A message at the bottom of the window. `set` changes it in place, so a job keeps the same one from
  * start to finish. Kinds: `busy` stays, `good` leaves by itself, `bad` waits until it's dismissed.
  * `share` is the short figure on the right, `done` how full the bar is (0 to 1) when that's known.
+ * `stop` gives a busy one a button that calls it.
  */
 function notice() {
   const box = $('#notices'), badge = el('span.badge'), title = el('b'), text = el('small'), share = el('span.share', { ariaHidden: 'true' })
-  const node = el('div.notice', {}, badge, el('div', {}, title, text), share, el('button.icon', { ariaLabel: 'Dismiss', onclick: close }, icon('x')), el('i.bar'))
+  const node = el('div.notice', {}, badge, el('div', {}, title, text), share, el('button.icon', { ariaLabel: 'Dismiss', onclick: () => now.stop ? now.stop() : close() }, icon('x')), el('i.bar'))
   let now = {}, timer
   const wait = () => { clearTimeout(timer); if (now.kind === 'good') timer = setTimeout(close, 4500) }
   node.onpointerenter = () => clearTimeout(timer)
@@ -342,6 +346,7 @@ function notice() {
       }
       node.style.setProperty('--done', next.done ?? 1)
       node.classList.toggle('known', next.done != null)
+      node.classList.toggle('stoppable', !!next.stop)
       if (next.kind === now.kind) return
       node.classList.remove(now.kind)
       node.classList.add(next.kind)
@@ -417,6 +422,7 @@ async function remove(m) {
     $('#sheet').close()
     notice().set({ kind: 'good', icon: 'trash', title: `${m.label} is in the trash` })
     await load()
+    autoSync(true)
   } catch (e) { oops(e) }
 }
 
@@ -425,9 +431,9 @@ async function question(build) {
   const sheet = $('#ask')
   while (sheet.open) await new Promise(r => sheet.addEventListener('close', r, { once: true })) // one at a time
   return new Promise(resolve => {
-    let answer = null
-    sheet.onclose = () => resolve(answer)
-    sheet.replaceChildren(...build(v => { answer = v; sheet.close() }))
+    // The event comes late: when another question follows at once, that one is open by then.
+    sheet.onclose = () => { if (!sheet.open) resolve(null) }
+    sheet.replaceChildren(...build(v => { resolve(v); sheet.close() }))
     sheet.showModal()
     $('[autofocus]', sheet)?.focus() // WebKit picks the first button
   })
@@ -498,10 +504,271 @@ function menu() {
     item('Change mods folder', () => pickFolder(false)),
     g.picked && item('Find mods folder for me', () => pickFolder(true)),
     item(`Browse ${new URL(g.site).host}`, () => open('site')),
+    item('Sync with another device', devicesSheet),
+    me.can_add_to_steam && item('Add Baffle to Steam', () => invoke('add_to_steam').catch(oops)),
   ].filter(Boolean))
   const at = $('#more').getBoundingClientRect()
   Object.assign($('#menu').style, { top: `${at.bottom + 8}px`, right: `${innerWidth - at.right}px` })
 }
+
+// ---------------------------------------------------------------- syncing
+
+let me = { clients: [] } // this device and the ones it knows
+const here = () => me.deck ? 'Steam Deck' : 'PC'
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+async function loadDevices() {
+  me = await invoke('devices')
+  document.documentElement.classList.toggle('gamemode', me.game_mode)
+  devicesOpen?.redraw()
+}
+
+let devicesOpen = null, connecting = false, trouble = ''
+async function devicesSheet() {
+  await loadDevices().catch(oops)
+  const opened = question(done => {
+    devicesOpen = { close: () => done(null), redraw: () => $('#ask').replaceChildren(...parts()) }
+    const act = (what, args) => invoke(what, args).catch(oops).then(loadDevices)
+    const toggle = (text, checked, change) => el('label.state', {}, text, el('span.switch', {}, el('input', { type: 'checkbox', role: 'switch', checked, onchange() { change(this.checked) } })))
+    const shut = el('button.quiet', { onclick: () => done(null) }, 'Close')
+    const parts = () => me.host ? [
+      el('h2', {}, `Syncs with ${me.host.name}`),
+      el('p', {}, syncing ? 'Syncing now.' : trouble || (localStorage.synced ? `Last synced ${new Date(+localStorage.synced).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.` : 'Not synced yet.')),
+      toggle('Sync by itself', !me.by_hand, on => act('set_by_hand', { on: !on }).then(() => autoSync())),
+      el('p', {}, `It does while Baffle is open on both. A mod you delete here is deleted there too, and the other way round. Switching mods on and off stays separate.`),
+      el('footer', {},
+        el('button.quiet', { onclick: () => act('forget', { key: me.host.key }).then(look) }, 'Disconnect'), shut,
+        el('button.main', { autofocus: true, disabled: syncing, onclick: () => { done(null); sync() } }, 'Sync now')),
+    ] : [
+      el('h2', {}, 'Sync with another device'),
+      el('p', {}, 'One device is the host. The other one connects to it, and both end up with the same mods.'),
+      toggle(`Make this ${here()} the host`, me.hosting, on => act('set_hosting', { on }).then(look)),
+      ...me.hosting ? [
+        el('p', {}, 'Now open this window on the other device and choose ', el('b', {}, me.name), '.', ...me.address ? [' If it isn\'t in the list, enter the address ', el('b', {}, me.address), '.'] : []),
+        me.clients.length && el('div.rows', {}, me.clients.map(c => el('div.row', {}, el('span', {}, el('b', {}, c.name), el('small', {}, 'Can sync with this host')),
+          el('button', { onclick: () => act('forget', { key: c.key }) }, 'Forget')))),
+      ] : [el('h3', {}, 'Or connect to a host'), rows, address],
+      el('footer', {}, shut),
+    ].filter(Boolean)
+
+    // Hosts in the network, looked for as long as the list is there.
+    const rows = el('div.rows'), input = el('input', { type: 'text', placeholder: 'Address, like 192.168.1.20', ariaLabel: 'Address of the host', spellcheck: false })
+    const connectTo = addr => { if (addr && !connecting) connect(addr) }
+    const address = el('form.field', { onsubmit(e) { e.preventDefault(); connectTo(input.value.trim()) } }, input, el('button', { type: 'submit' }, 'Connect'))
+    let now
+    const list = found => {
+      if (now === (now = JSON.stringify(found))) return // or the focus is lost
+      rows.replaceChildren(...found.map(f => el('div.row', {}, el('span', {}, el('b', {}, f.name), el('small', {}, f.addr.split(':')[0])), el('button', { onclick: () => connectTo(f.addr) }, 'Connect'))))
+      if (!found.length) rows.replaceChildren(el('p.row', {}, 'Looking for a host in your network'))
+    }
+    let looking = false
+    async function look() {
+      if (looking) return
+      looking = true
+      while (devicesOpen && !me.host && !me.hosting) list(await invoke('find_hosts').catch(() => []))
+      looking = false
+    }
+    list([])
+    look()
+    return parts()
+  })
+  await opened
+  devicesOpen = null
+}
+
+async function connect(addr) {
+  connecting = true
+  try {
+    await invoke('pair', { addr })
+    delete localStorage.synced
+    trouble = ''
+    await loadDevices()
+    devicesOpen?.close()
+    sync()
+  } catch (e) { oops(e) }
+  connecting = false
+}
+
+/** Both devices show the same code, or there's someone else in between. */
+let pairing = null
+function askPair({ who, code }) {
+  const mine = pairing = { over: false }
+  devicesOpen?.close()
+  question(done => {
+    mine.close = () => done(null)
+    if (mine.over) queueMicrotask(mine.close)
+    return [
+      el('h2', {}, `Connect with ${who}?`),
+      el('p', {}, `${who} should show this code too. Say yes on both.`),
+      el('div.code', {}, code),
+      el('footer', {}, el('button.quiet', { onclick: () => done(false) }, 'No, cancel'), el('button.main', { autofocus: true, onclick: () => done(true) }, 'Yes, it\'s the same')),
+    ]
+  }).then(yes => {
+    if (mine.over) return
+    invoke('pair_answer', { yes: !!yes })
+    if (yes) (mine.wait = notice()).set({ kind: 'busy', icon: 'sync', title: `Waiting for ${who}`, text: 'Say yes there too' })
+  })
+}
+function endPair() {
+  if (!pairing) return
+  pairing.over = true
+  pairing.close?.()
+  pairing.wait?.close()
+  pairing = null
+}
+
+/** "3 mods to this PC, 1 to FINN-PC, 1 deleted" */
+function tally(games, host) {
+  const n = key => games.reduce((sum, g) => sum + g[key].length, 0)
+  const got = n('got'), sent = n('sent'), gone = n('removed_here') + n('removed_there')
+  return [got && `${plural(got, 'mod')} to this ${here()}`, sent && `${got ? sent : plural(sent, 'mod')} to ${host}`, gone && `${gone} deleted`].filter(Boolean).join(', ')
+}
+
+let syncing = false, synced = 0
+/** Quietly means by itself: it only shows up when there is something to copy. */
+async function sync(quiet = false) {
+  if (syncing || run || !me.host) return
+  syncing = true
+  trouble = ''
+  const host = me.host.name, stop = () => invoke('stop_sync')
+  const gameName = id => games.find(g => g.id === id)?.name
+  let job = null, over = false
+  const tell = p => {
+    if (over || (quiet && p.checking)) return
+    job ??= notice()
+    const done = p.total ? p.done / p.total : null
+    job.set({ kind: 'busy', icon: 'sync', title: p.checking ? `Comparing with ${host}` : `Syncing with ${host}`, text: p.name || gameName(p.game), share: done != null && `${Math.floor(done * 100)}%`, done, stop })
+  }
+  const go = sure => {
+    const progress = new window.__TAURI__.core.Channel()
+    progress.onmessage = tell
+    return invoke('sync', { sure, progress })
+  }
+  try {
+    if (!quiet) tell({ checking: true, name: 'Looking for it in your network' })
+    let out = await go(false)
+    if (out.ask) {
+      job?.close()
+      job = null
+      if (quiet) { trouble = 'These mods folders haven\'t been synced before. Press Sync now to see what would change.'; return }
+      if (!await askSync(out.games, host)) return
+      out = await go(true)
+    }
+    over = true
+    synced = localStorage.synced = Date.now()
+    const text = tally(out.games, host), errors = out.games.flatMap(g => g.errors), notes = out.games.flatMap(g => g.notes)
+    const skipped = quiet ? [] : out.skipped.map(id => `${gameName(id)} has a mods folder on only one of the two. Start it once on the other.`)
+    if (text) await load()
+    if (text || !quiet) (job ??= notice()).set({ kind: 'good', icon: 'sync', title: text ? `Synced with ${host}` : `Already the same as ${host}`, text: [text, ...skipped, ...notes].filter(Boolean).join('\n') })
+    else job?.close()
+    if (errors.length) notice().set({ kind: 'bad', title: `${plural(errors.length, 'mod')} didn't sync`, text: errors.join('\n') })
+  } catch (e) {
+    over = true
+    if (e === 'Stopped') job?.close()
+    else {
+      trouble = String(e)
+      if (job) job.set({ kind: 'bad', title: `Couldn't sync with ${host}`, text: trouble })
+    }
+    load() // some may have arrived
+  } finally {
+    syncing = false
+    devicesOpen?.redraw()
+  }
+}
+
+function askSync(reports, host) {
+  return question(done => [
+    el('h2', {}, `Sync with ${host}?`),
+    el('div.rows', {}, reports.map(r => el('div.row', {}, el('span', {}, el('b', {}, games.find(g => g.id === r.game).name), el('small', {}, [tally([r], host) || 'Already the same', r.bytes && size(r.bytes)].filter(Boolean).join(' · ')))))),
+    el('p', {}, `Where both have a different version of a mod, the one on ${host} is kept and the other goes to the trash.`),
+    el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Not now'), el('button.main', { autofocus: true, onclick: () => done(true) }, 'Sync')),
+  ])
+}
+
+/** Keeps up with the host while this window is in front. `now` when something just changed here. */
+function autoSync(now) {
+  if (me.host && !me.by_hand && document.hasFocus() && (now || Date.now() - synced > 20e3)) sync(true)
+}
+
+// ---------------------------------------------------------------- controller and arrow keys
+
+const layer = () => $('#menu:popover-open') ?? [...document.querySelectorAll('dialog[open]')].at(-1) ?? document.body
+
+/** Moves the focus to the nearest thing in that direction. */
+function go(dx, dy) {
+  const from = document.activeElement, all = [...layer().querySelectorAll('button, input')].filter(n => !n.disabled && n.checkVisibility() && !n.closest('[inert]'))
+  if (!all.includes(from)) return reach(all.find(n => n.matches('.mod .open') && n.getBoundingClientRect().top > 100) ?? all.find(n => n.id === 'play' || n.matches('.main')) ?? all[0])
+  const a = from.getBoundingClientRect(), card = from.closest('.mod')
+  const nearest = nodes => {
+    let best = null, least = Infinity
+    for (const n of nodes) {
+      if (n === from || (dy && card && n.closest('.mod') === card)) continue
+      const b = n.getBoundingClientRect()
+      const x = b.x + b.width / 2 - a.x - a.width / 2, y = b.y + b.height / 2 - a.y - a.height / 2
+      const ahead = dx ? x * dx : y * dy
+      if (ahead < 8 || (dy && (dy > 0 ? b.top < a.bottom - 4 : b.bottom > a.top + 4))) continue // up and down mean another row
+      const gap = dx ? Math.max(0, b.top - a.bottom, a.top - b.bottom) : Math.max(0, b.left - a.right, a.left - b.right)
+      const far = ahead + 3 * gap + .3 * Math.abs(dx ? y : x)
+      if (far < least) [best, least] = [n, far]
+    }
+    return best
+  }
+  // The filters stick to the top of the window, in front of the cards further up.
+  reach((card && nearest(all.filter(n => n.closest('#list')))) || nearest(all))
+}
+function reach(node) {
+  if (!node) return
+  node.focus({ preventScroll: true })
+  node.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' })
+  if (node.type === 'radio') node.click()
+}
+
+function back() {
+  const top = layer()
+  if (top.id === 'menu') top.hidePopover()
+  else if (top !== document.body) top.close()
+  else if (view.find) { $('#find input').value = view.find = ''; render() }
+}
+const next = (row, by) => {
+  const all = [...row.querySelectorAll('button')], at = all.findIndex(b => b.ariaPressed === 'true')
+  all[at + by]?.click()
+}
+const outside = run => () => { if (layer() === document.body) run() }
+const typeIn = field => { field.focus(); if (me.game_mode) open('keyboard') }
+
+// By the standard layout, which is what Steam's own virtual controller has.
+const PAD = {
+  0: () => { const n = document.activeElement; n.matches('input[type=search], input[type=text]') ? typeIn(n) : n === document.body ? go(0, 1) : n.click() },
+  1: back,
+  2: () => (layer() === document.body ? document.activeElement.closest('.mod') : layer())?.querySelector('.switch input:enabled')?.click(),
+  3: outside(() => typeIn($('#find input'))),
+  4: outside(() => next($('#games'), -1)), 5: outside(() => next($('#games'), 1)),
+  6: outside(() => next($('#tabs'), -1)), 7: outside(() => next($('#tabs'), 1)),
+  9: () => layer() === document.body ? $('#more').click() : back(),
+  12: () => go(0, -1), 13: () => go(0, 1), 14: () => go(-1, 0), 15: () => go(1, 0),
+}
+const held = {} // button -> when it does its thing again
+function poll() {
+  const pads = [...navigator.getGamepads()].filter(Boolean)
+  if (!pads.length) return polling = false
+  requestAnimationFrame(poll)
+  const now = performance.now(), tilt = (axis, way) => pads.some(p => p.axes[axis] * way > .6)
+  const stick = { 12: () => tilt(1, -1), 13: () => tilt(1, 1), 14: () => tilt(0, -1), 15: () => tilt(0, 1) }
+  for (const [id, act] of Object.entries(PAD)) {
+    if (!pads.some(p => p.buttons[id]?.pressed) && !stick[id]?.()) { delete held[id]; continue }
+    const first = !(id in held)
+    if (!first && now < held[id]) continue
+    held[id] = first ? now + 380 : now + 110
+    // The controller is also heard while a game is in front.
+    if (!document.hasFocus() || (!first && !stick[id])) continue
+    document.documentElement.classList.add('pad')
+    act()
+  }
+  const scroll = pads.map(p => p.axes[3] ?? 0).find(v => Math.abs(v) > .2)
+  if (scroll && document.hasFocus()) (layer() === document.body ? $('#scroller') : $('.rows', layer()))?.scrollBy(0, scroll * 20)
+}
+let polling = false
+const listen = () => { if (!polling) { polling = true; poll() } }
 
 // ---------------------------------------------------------------- updates
 
@@ -551,6 +818,10 @@ $('#sort').onclick = () => {
 $('#find input').oninput = e => { view.find = e.target.value.trim(); render() }
 addEventListener('keydown', e => {
   const typing = e.target.matches?.('input[type=search]'), modal = $('dialog[open]')
+  const way = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key]
+  const text = typing || e.target.matches?.('input[type=text]')
+  if (way && !e.ctrlKey && !e.altKey && !e.shiftKey && !(text && way[0]) && e.target.type !== 'radio') { e.preventDefault(); go(...way) }
+  if (e.key === 'Enter' && e.target.type === 'checkbox') e.target.click()
   if (modal) return
   if ((e.key === '/' && !typing) || (e.key === 'f' && e.ctrlKey)) { e.preventDefault(); $('#find input').focus() }
   if (e.ctrlKey && games[e.key - 1]) show(games[e.key - 1].id)
@@ -558,7 +829,24 @@ addEventListener('keydown', e => {
 })
 addEventListener('contextmenu', e => { if (!e.target.matches('input')) e.preventDefault() })
 addEventListener('resize', () => { if (current()) { mark($('#games'), view.game); mark($('#tabs'), view.cat) } })
-addEventListener('focus', () => load()) // mods may have changed, or the game may have run, while we were away
+addEventListener('focus', () => { load(); autoSync() }) // mods may have changed, or the game may have run, while we were away
+addEventListener('pointermove', () => document.documentElement.classList.remove('pad'))
+addEventListener('gamepadconnected', listen)
+$('#devices').onclick = devicesSheet
+setInterval(autoSync, 60e3)
+
+const on = (event, run) => window.__TAURI__.event.listen(event, e => run(e.payload))
+on('pair', askPair)
+on('paired', endPair)
+on('devices', () => {
+  loadDevices()
+  notice().set({ kind: 'good', icon: 'sync', title: 'Connected', text: `It can now sync with this ${here()}` })
+})
+on('served', async s => {
+  await load()
+  const n = [s.got.length && `${plural(s.got.length, 'mod')} came in`, s.sent.length && `${plural(s.sent.length, 'mod')} went out`, s.removed.length && `${s.removed.length} deleted`]
+  notice().set({ kind: 'good', icon: 'sync', title: `${s.who} synced`, text: [n.filter(Boolean).join(', '), ...s.notes].join('\n') })
+})
 
 window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
   const over = payload.type === 'enter' || payload.type === 'over'
@@ -567,6 +855,7 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
 })
 
 $('#notices').showPopover()
+await loadDevices().catch(console.warn)
 await load().catch(e => oops(e))
 $('#games').append(...games.map(g => el('button', { 'data-id': g.id, onclick: () => show(g.id) }, g.name)))
 $('#art').append(...games.map((g, i) => el('img', { alt: '', 'data-game': g.id, style: `--from: ${i ? 5 : -5}%`, onerror() { this.remove() }, src: convertFileSrc(`hero/${g.id}`, 'art') })))
@@ -574,4 +863,5 @@ $('#drop b').textContent = 'Drop to install'
 await document.fonts.ready
 render({ entrance: true })
 sayUpdated()
+autoSync()
 offerUpdate().catch(console.warn) // offline is fine
