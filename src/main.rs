@@ -41,7 +41,7 @@ fn game(id: &str) -> R<&'static Game> {
 fn steam_roots(app: &AppHandle) -> Vec<PathBuf> {
     // ponytail: the default Steam folders only. Read the registry if someone moved it on Windows.
     let home = app.path().home_dir().unwrap_or_default();
-    [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"]
+    [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam", "snap/steam/common/.local/share/Steam"]
         .iter()
         .map(|p| home.join(p))
         .chain([PathBuf::from(r"C:\Program Files (x86)\Steam")])
@@ -101,7 +101,7 @@ fn picked_folders(app: &AppHandle) -> BTreeMap<String, PathBuf> {
 /// The mods folder the game reads. None until the game has run once and made its documents folder.
 fn mods_dir(app: &AppHandle, g: &Game) -> Option<PathBuf> {
     if let Some(p) = picked_folders(app).remove(g.id) {
-        return Some(p);
+        return Some(mods::meant(&p));
     }
     let docs = Path::new("PiBoSo").join(g.name);
     // Under Proton the game has its own Documents folder, inside its prefix.
@@ -125,6 +125,11 @@ fn native_path(p: &str, drive_c: Option<&Path>) -> PathBuf {
     let (Some(c), Some((drive, rest))) = (drive_c, p.split_once(':')) else { return PathBuf::from(p) };
     let rest = rest.replace('\\', "/");
     let rest = rest.trim_start_matches('/');
+    // Wine keeps its drives as links next to drive_c.
+    let link = c.with_file_name("dosdevices").join(format!("{}:", drive.to_ascii_lowercase()));
+    if link.symlink_metadata().is_ok() {
+        return link.canonicalize().unwrap_or(link).join(rest);
+    }
     if drive.eq_ignore_ascii_case("z") { Path::new("/").join(rest) } else { c.join(rest) }
 }
 
@@ -202,12 +207,19 @@ fn set_all(app: AppHandle, game: &str, rels: Vec<String>, enable: bool) -> R<Vec
 }
 
 #[tauri::command(async)]
-fn remove(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<()> {
+fn remove(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<bool> {
     let _lock = busy();
     if let Some(id) = rel.strip_prefix(mods::game::PREFIX) {
-        return mods::game::remove(&need_game(&app, game)?, id);
+        return mods::game::remove(&need_game(&app, game)?, id).map(|_| false);
     }
     mods::remove(&need_mods(&app, game)?, rel, enabled)
+}
+
+/// Undoes `remove`, when that said it can be.
+#[tauri::command(async)]
+fn restore(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<()> {
+    let _lock = busy();
+    mods::restore(&need_mods(&app, game)?, rel, enabled)
 }
 
 #[tauri::command(async)]
@@ -428,7 +440,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            status, set_enabled, set_all, remove, install, forget_unpacked, downloads, pick_files, pick_folder, open, find_update, install_update,
+            status, set_enabled, set_all, remove, restore, install, forget_unpacked, downloads, pick_files, pick_folder, open, find_update, install_update,
             devices::devices, devices::set_hosting, devices::set_by_hand, devices::forget, devices::find_hosts, devices::pair,
             devices::pair_answer, devices::sync, devices::stop_sync, devices::add_to_steam
         ])
@@ -453,5 +465,18 @@ mod tests {
         assert_eq!(native_path(r"Z:\home\me\mods", c), Path::new("/home/me/mods"));
         assert_eq!(native_path(r"C:\mods", c), Path::new("/pfx/drive_c/mods"));
         assert_eq!(native_path(r"D:\mods", None), Path::new(r"D:\mods"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proton_drives() {
+        let pfx = std::env::temp_dir().canonicalize().unwrap().join(format!("baffle-pfx-{}", std::process::id()));
+        for d in ["dosdevices", "drive_c", "games"] { fs::create_dir_all(pfx.join(d)).unwrap() }
+        std::os::unix::fs::symlink(pfx.join("games"), pfx.join("dosdevices/d:")).unwrap();
+        std::os::unix::fs::symlink("../drive_c", pfx.join("dosdevices/c:")).unwrap();
+        let c = pfx.join("drive_c");
+        assert_eq!(native_path(r"D:\My\mods", Some(&c)), pfx.join("games/My/mods"));
+        assert_eq!(native_path(r"C:\mods", Some(&c)), c.join("mods"));
+        fs::remove_dir_all(&pfx).unwrap();
     }
 }

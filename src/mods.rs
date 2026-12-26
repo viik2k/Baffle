@@ -29,10 +29,20 @@ const PACKAGE_TARGETS: [&str; 8] = [
 const DOCS: [&str; 10] = ["txt", "md", "url", "pdf", "nfo", "jpg", "jpeg", "png", "db", "html"];
 const MAX_READ: u64 = 128 << 20;
 
-/// Changes to mod files happen one at a time.
-pub fn busy() -> MutexGuard<'static, ()> {
+/// Changes to mod files happen one at a time, also when a second Baffle is open.
+pub fn busy() -> Busy {
     static BUSY: Mutex<()> = Mutex::new(());
-    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+    let here = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+    // Without the file it still works, just not across two of them.
+    let file = File::options().read(true).create(true).append(true).open(lock_file()).ok().filter(|f| f.lock().is_ok());
+    Busy(file, here)
+}
+/// Closing the file unlocks it.
+pub struct Busy(#[allow(dead_code)] Option<File>, #[allow(dead_code)] MutexGuard<'static, ()>);
+
+fn lock_file() -> PathBuf {
+    let user = std::env::var("USER").unwrap_or_default().replace(['/', '\\'], "_");
+    std::env::temp_dir().join(format!("baffle-{user}.lock"))
 }
 
 #[derive(Serialize)]
@@ -78,11 +88,31 @@ fn root(mods: &Path, enabled: bool) -> PathBuf {
 pub fn locate(mods: &Path, rel: &str, enabled: bool) -> R<PathBuf> {
     let rel = Path::new(rel);
     let inside = rel.components().count() >= 2 && rel.components().all(|c| matches!(c, Component::Normal(_)));
-    let path = root(mods, enabled).join(rel);
+    let mut path = root(mods, enabled);
+    if inside {
+        for part in rel.iter().map(OsStr::to_string_lossy) {
+            let exact = path.join(&*part);
+            // On Linux a name can hold bytes that aren't text, and the web view only knows it as "Monta\u{fffd}a".
+            let garbled = part.contains(char::REPLACEMENT_CHARACTER) && exact.symlink_metadata().is_err();
+            let mut same = if garbled { children(&path) } else { vec![] }.into_iter().filter(|p| file_name(p) == part);
+            path = match (same.next(), same.next()) { (Some(only), None) => only, _ => exact };
+        }
+    }
     if !inside || path.symlink_metadata().is_err() {
         return Err(format!("{} is no longer there", rel.display()));
     }
     Ok(path)
+}
+
+/// The mods folder someone meant: they may have chosen the one it's in, or one of those inside it.
+pub fn meant(dir: &Path) -> PathBuf {
+    let named = |d: &Path| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods"));
+    if let Some(up) = dir.parent().filter(|up| named(up) && dir.file_name().and_then(category).is_some()) {
+        return up.to_path_buf();
+    }
+    let inside = resolve(dir, Path::new("mods"));
+    let holds_mods = children(dir).iter().any(|p| p.file_name().and_then(category).is_some());
+    if !named(dir) && !holds_mods && inside.is_dir() { inside } else { dir.to_path_buf() }
 }
 
 // ---------------------------------------------------------------- listing
@@ -322,8 +352,33 @@ pub fn set_all<'a>(mods: &Path, rels: impl Iterator<Item = &'a str>, enable: boo
     rels.filter(|rel| !there(rel)).filter_map(|rel| set_enabled(mods, rel, enable).err()).collect()
 }
 
-pub fn remove(mods: &Path, rel: &str, enabled: bool) -> R<()> {
-    to_trash(&locate(mods, rel, enabled)?).map_err(|e| format!("Couldn't move it to the trash: {e}"))
+/// What went to the trash since the start, by where it was.
+static TRASHED: Mutex<BTreeMap<PathBuf, trash::TrashItem>> = Mutex::new(BTreeMap::new());
+
+/// Returns whether `restore` can bring it back.
+pub fn remove(mods: &Path, rel: &str, enabled: bool) -> R<bool> {
+    let path = locate(mods, rel, enabled)?;
+    let listed = || if cfg!(test) { None } else { trash::os_limited::list().ok() };
+    let before: Option<BTreeSet<_>> = listed().map(|l| l.into_iter().map(|i| i.id).collect());
+    to_trash(&path).map_err(|e| format!("Couldn't move it to the trash: {e}"))?;
+    // Not by its name or time: systems disagree on those.
+    let mut new: Vec<_> = before.zip(listed()).map(|(b, l)| l.into_iter().filter(|i| !b.contains(&i.id)).collect()).unwrap_or_default();
+    let mut trashed = TRASHED.lock().unwrap_or_else(PoisonError::into_inner);
+    trashed.remove(&path);
+    if new.len() == 1 { trashed.insert(path, new.remove(0)); return Ok(true) }
+    Ok(false)
+}
+
+/// Brings back what `remove` put in the trash.
+pub fn restore(mods: &Path, rel: &str, enabled: bool) -> R<()> {
+    let path = root(mods, enabled).join(rel);
+    let gone = || format!("{rel} is no longer in the trash");
+    if path.symlink_metadata().is_ok() {
+        return Err(format!("There's a new {rel} now, so the old one stays in the trash"));
+    }
+    let item = TRASHED.lock().unwrap_or_else(PoisonError::into_inner).remove(&path).ok_or_else(gone)?;
+    fs::create_dir_all(path.parent().unwrap_or(&path)).map_err(|e| e.to_string())?;
+    trash::os_limited::restore_all([item]).map_err(|e| format!("Couldn't bring it back: {e}"))
 }
 
 fn to_trash(path: &Path) -> Result<(), trash::Error> {
@@ -397,11 +452,7 @@ fn unpack(home: &Path, src: &Path, name: &str) -> R<Unpacked> {
         return Ok(u);
     }
     drop(last);
-    // Left by a Baffle that was killed halfway. A newer one may be in use by another copy.
-    for old in children(home).iter().filter(|p| file_name(p).starts_with(STAGING)) {
-        let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if age.is_some_and(|a| a > Duration::from_secs(24 * 3600)) { let _ = fs::remove_dir_all(old); }
-    }
+    sweep(home, STAGING);
     let stage = TempDir(home.join(format!("{STAGING}{}", std::process::id())));
     let _ = fs::remove_dir_all(&stage.0);
     let new = stage.0.join("new");
@@ -411,8 +462,9 @@ fn unpack(home: &Path, src: &Path, name: &str) -> R<Unpacked> {
     } else if detect::any_ext(src, &detect::ARCHIVES) {
         extract(src, &new).map_err(|e| format!("Couldn't unpack {}: {e}", file_name(src)))?;
     } else {
-        fs::copy(src, new.join(file_name(src))).map_err(|e| format!("Couldn't copy {name}: {e}"))?;
+        fs::copy(src, new.join(src.file_name().unwrap_or_default())).map_err(|e| format!("Couldn't copy {name}: {e}"))?;
     }
+    fix_names(&new);
 
     // A pack of archives. Three deep is enough for real ones, and ends for a hostile one.
     let mut failed = BTreeMap::new();
@@ -422,7 +474,7 @@ fn unpack(home: &Path, src: &Path, name: &str) -> R<Unpacked> {
         for a in inner {
             let to = (1..).map(|n| a.with_file_name(if n > 1 { format!("{} ({n})", stem(&a)) } else { stem(&a) })).find(|p| !p.exists()).unwrap();
             match fs::create_dir(&to).map_err(|e| e.to_string()).and_then(|_| extract(&a, &to)) {
-                Ok(()) => { let _ = fs::remove_file(&a); }
+                Ok(()) => { let _ = fs::remove_file(&a); fix_names(&to); }
                 Err(e) => {
                     let _ = fs::remove_dir_all(&to);
                     failed.insert(a, e);
@@ -433,6 +485,38 @@ fn unpack(home: &Path, src: &Path, name: &str) -> R<Unpacked> {
     Ok(Unpacked { src: src.to_path_buf(), stamp, stage, failed })
 }
 const STAGING: &str = ".baffle-staging-";
+
+/// Removes what a Baffle that was killed halfway left. A newer one may be in use by another copy.
+fn sweep(home: &Path, prefix: &str) {
+    for old in children(home).iter().filter(|p| file_name(p).starts_with(prefix)) {
+        let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(24 * 3600)) { let _ = fs::remove_dir_all(old); }
+    }
+}
+
+/// Old zip programs save accents as one byte, and on Linux those end up in the file names. The game
+/// can't open such files, so they get the names that were meant.
+fn fix_names(dir: &Path) {
+    #[cfg(unix)]
+    for path in children(dir) {
+        use std::os::unix::ffi::OsStrExt;
+        // Links aren't followed: a hostile archive could point one at your own files.
+        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) { fix_names(&path) }
+        let Some(name) = path.file_name().filter(|n| n.to_str().is_none()) else { continue };
+        let to = path.with_file_name(dos_text(name.as_bytes()));
+        if to.symlink_metadata().is_err() { let _ = fs::rename(&path, to); }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Zip programs used the DOS code page, others the Windows one. Their accented letters hardly
+/// overlap: what is a letter in DOS is mostly punctuation in Windows.
+#[cfg(unix)]
+fn dos_text(bytes: &[u8]) -> String {
+    const DOS: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑ"; // code page 850 from 0x80
+    bytes.iter().map(|b| DOS.chars().nth(b.wrapping_sub(0x80) as usize).unwrap_or(*b as char)).collect()
+}
 
 /// bsdtar refuses absolute paths and `..` by default, so a hostile archive stays in there.
 fn extract(archive: &Path, to: &Path) -> R<()> {
@@ -465,8 +549,31 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
     let mut old = BTreeMap::new();
     let key = |p: &Path| if cfg!(windows) { p.to_string_lossy().to_lowercase() } else { p.to_string_lossy().into_owned() };
     let mut conflicts = BTreeSet::new();
+    let bikes = whole_bikes(&plan.files);
+    let mut emptied = vec![];
     for enabled in [true, false] {
         let base = self::root(mods, enabled);
+        // The same mod can come as Foo.pkz and as a folder Foo, and a new version of a bike must not
+        // keep files of the old one. Its paints are mods of their own, so those stay.
+        let folders = plan.files.iter().filter(|(_, to)| has_ext(to, "pkz")).map(|(_, to)| to.with_extension("")).chain(bikes.iter().cloned());
+        for d in folders {
+            let dir = resolve(&base, &d);
+            let there = match d.iter().next().and_then(category) {
+                Some("tracks") if is_mod_dir(&dir, "tracks") => files_under(&dir),
+                Some("bikes") if is_whole_bike(&children(&dir)) => files_under(&dir).into_iter().filter(|f| !is_paint(f, &dir)).collect(),
+                _ => continue,
+            };
+            conflicts.insert(slashes(dir.strip_prefix(&base).unwrap_or(&d)));
+            old.extend(there.into_iter().map(|f| (key(&f), f)));
+            emptied.push(dir);
+        }
+        for d in plan.tracks.iter().chain(&bikes) {
+            let there = resolve(&base, &d.with_file_name(format!("{}.pkz", file_name(d))));
+            if there.is_file() {
+                conflicts.insert(slashes(there.strip_prefix(&base).unwrap_or(d)));
+                old.insert(key(&there), there);
+            }
+        }
         for t in &plan.tracks {
             let dir = resolve(&base, t);
             // "tracks/supercross" can also be a folder with other tracks in it. Those stay.
@@ -515,6 +622,7 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
     } else {
         notes.extend(swap(mods, old, new, &label)?);
     }
+    emptied.iter().for_each(|d| remove_empty(d));
     remove_empty(&disabled_root(mods));
     notes.extend(up.failed.iter().map(|(a, why)| format!("Couldn't unpack {}: {why}", file_name(a))));
     let left: Vec<_> = plan.left.iter().filter(|f| !up.failed.contains_key(*f)).map(|f| file_name(f)).collect();
@@ -522,6 +630,23 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
         notes.push(format!("Left out {first}{}, which the game doesn't use", if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) }));
     }
     Ok(Outcome { installed, note: (!notes.is_empty()).then(|| notes.join("\n")), launch, ..Default::default() })
+}
+
+/// Folders in the plan with a complete bike in them. A package can also hold a few files to put over
+/// a bike you have, like another engine.
+fn whole_bikes(files: &[(PathBuf, PathBuf)]) -> BTreeSet<PathBuf> {
+    let mut dirs: BTreeMap<&Path, Vec<PathBuf>> = BTreeMap::new();
+    for (_, to) in files.iter().filter(|(_, to)| to.iter().next().and_then(category) == Some("bikes")) {
+        dirs.entry(to.parent().unwrap_or(to)).or_default().push(to.clone());
+    }
+    dirs.into_iter().filter(|(_, own)| is_whole_bike(own)).map(|(d, _)| d.to_path_buf()).collect()
+}
+/// Its model, how it's put together, and an engine.
+fn is_whole_bike(own: &[PathBuf]) -> bool {
+    ["edf", "hrc", "engn"].iter().all(|e| own.iter().any(|f| has_ext(f, e)))
+}
+fn is_paint(file: &Path, bike: &Path) -> bool {
+    has_ext(file, "pnt") || file.strip_prefix(bike).is_ok_and(|r| r.iter().next().is_some_and(|d| d.eq_ignore_ascii_case("paints")))
 }
 
 /// A new folder in `home` for what gets replaced, on its way to the trash.

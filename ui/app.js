@@ -263,39 +263,105 @@ function listed(g) {
   return g.mods.filter(m => hit(m) && (view.cat === 'all' || m.category === view.cat))
 }
 
-/** Switches everything in the list on or off, with a way back to how it was. */
-async function toggleAll(on) {
-  const game = view.game, before = new Map(current().mods.map(m => [m.rel, m.enabled]))
-  const set = async (mods, enable) => {
-    loads++ // a listing from before this change would flip them back
-    const errors = mods.length ? await invoke('set_all', { game, rels: mods.map(m => m.rel), enable }) : []
-    await load({})
-    return errors
+/** What a mod is called in a set. A plugin copied in by hand goes by its file until it's switched off. */
+const keyOf = m => m.category === 'plugins' ? `game:${m.name}` : m.rel
+const whatsOn = g => new Map(g.mods.filter(m => !m.twin).map(m => [keyOf(m), m.enabled]))
+const wrongIn = (g, want, enable) => g.mods.filter(m => !m.twin && m.enabled !== enable && want.get(keyOf(m)) === enable)
+
+/** Switches many mods and lists them again. Returns what went wrong. */
+async function switchMods(game, mods, enable) {
+  if (!mods.length) return []
+  loads++ // a listing from before this change would flip them back
+  const errors = await invoke('set_all', { game, rels: mods.map(m => m.rel), enable })
+  await load({})
+  return errors
+}
+
+/** Makes on and off what `want` says. Mods it doesn't know stay how they are. */
+async function putBack(game, want) {
+  const errors = new Set()
+  // A bike takes its paints along, both ways, so the ones that should be on without it go last.
+  for (const enable of [true, false, true]) {
+    for (const e of await switchMods(game, wrongIn(games.find(g => g.id === game), want, enable), enable)) errors.add(e)
   }
-  const mods = listed(current()).filter(m => m.enabled !== on && !m.twin), job = notice()
-  const word = on ? 'on' : 'off'
-  const finish = (errors, done) => {
-    if (errors.length) notice().set({ kind: 'bad', title: `${plural(errors.length, 'mod')} couldn't be switched`, text: errors.join('\n') })
-    job.set({ kind: 'good', slow: true, ...done })
-  }
-  job.set({ kind: 'busy', icon: 'misc', title: `Switching ${plural(mods.length, 'mod')} ${word}` })
-  const undo = async () => {
-    job.set({ kind: 'busy', icon: 'misc', title: 'Switching them back' })
+  return [...errors]
+}
+
+/** Runs a change to many mods, with a way back to how it was. `said` gets the errors. */
+async function switchMany(title, change, said) {
+  const game = view.game, before = whatsOn(current()), job = notice()
+  const busy = title => job.set({ kind: 'busy', icon: 'misc', title })
+  const go = async (change, said, undo) => {
     try {
-      const errors = []
-      // On first: a bike brings all of its paints along, also the ones that were off.
-      for (const enable of [true, false]) {
-        const wrong = games.find(g => g.id === game).mods.filter(m => !m.twin && before.get(m.rel) === enable && m.enabled !== enable)
-        errors.push(...await set(wrong, enable))
-      }
-      finish(errors, { title: 'Everything is back how it was' })
+      const errors = await change(game)
+      if (errors.length) notice().set({ kind: 'bad', title: `${plural(errors.length, 'mod')} couldn't be switched`, text: errors.join('\n') })
+      job.set({ kind: 'good', slow: true, undo, ...said(errors) })
     } catch (e) { job.close(); oops(e) }
   }
-  try {
-    const errors = await set(mods, on)
-    finish(errors, { title: `Switched ${plural(mods.length - errors.length, 'mod')} ${word}`, undo })
-  } catch (e) { job.close(); oops(e) }
+  busy(title)
+  await go(change, said, () => { busy('Switching them back'); go(game => putBack(game, before), () => ({ title: 'Everything is back how it was' })) })
 }
+
+/** Switches everything in the list on or off. */
+function toggleAll(on) {
+  const mods = listed(current()).filter(m => m.enabled !== on && !m.twin), word = on ? 'on' : 'off'
+  return switchMany(`Switching ${plural(mods.length, 'mod')} ${word}`, game => switchMods(game, mods, on),
+    errors => ({ title: `Switched ${plural(mods.length - errors.length, 'mod')} ${word}` }))
+}
+
+// ---------------------------------------------------------------- mod sets
+
+// By game: [{ name, mods: { key: on or off } }]
+const allSets = () => JSON.parse(localStorage.sets ?? '{}')
+const setsOf = id => allSets()[id] ?? []
+const keepSets = (id, sets) => localStorage.sets = JSON.stringify({ ...allSets(), [id]: sets.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })) })
+const isOn = (g, want) => ![true, false].some(on => wrongIn(g, want, on).length)
+
+function useSet({ name, mods }) {
+  const g = current(), want = new Map(Object.entries(mods)), have = whatsOn(g)
+  const gone = [...want].filter(([key, on]) => on && !have.has(key)).length
+  const text = gone ? `${plural(gone, 'mod')} in it ${gone === 1 ? 'is' : 'are'} no longer here` : ''
+  if (isOn(g, want)) return notice().set({ kind: 'good', title: `“${name}” is on already`, text })
+  return switchMany(`Switching to “${name}”`, game => putBack(game, want), () => ({ title: `“${name}” is on`, text }))
+}
+
+const setsSheet = () => question(done => {
+  const g = current(), rows = el('div.rows')
+  const input = el('input', { type: 'text', maxLength: 30, placeholder: 'Name, like Race night', ariaLabel: 'Name of the set', spellcheck: false, oninput: () => label() })
+  const save = el('button', { type: 'submit' })
+  const label = () => { save.textContent = setsOf(g.id).some(s => s.name === input.value.trim()) ? 'Replace' : 'Save' }
+  const form = el('form.field', { onsubmit(e) {
+    e.preventDefault()
+    const name = input.value.trim(), mods = Object.fromEntries(whatsOn(g))
+    if (!name) return input.focus()
+    try { keepSets(g.id, [...setsOf(g.id).filter(s => s.name !== name), { name, mods }]) } catch { return oops('There\'s no room to save it') }
+    done(null)
+    notice().set({ kind: 'good', title: `Saved “${name}”`, text: `Press ⋯ to switch to it. ${plural(Object.values(mods).filter(Boolean).length, 'mod')} on.` })
+  } }, input, save)
+  const draw = () => {
+    rows.replaceChildren(...setsOf(g.id).map(s => {
+      const states = Object.values(s.mods), on = states.filter(Boolean).length
+      return el('div.row', {},
+        el('span', {}, el('b', { title: s.name }, s.name), el('small', {}, [`${on} on, ${states.length - on} off`, isOn(g, new Map(Object.entries(s.mods))) && 'On now'].filter(Boolean).join(' · '))),
+        el('button', { ariaLabel: `Use ${s.name}`, onclick: () => { done(null); useSet(s) } }, 'Use'),
+        el('button.icon', { ariaLabel: `Delete ${s.name}`, onclick() {
+          keepSets(g.id, setsOf(g.id).filter(o => o.name !== s.name))
+          draw()
+          input.focus()
+          const job = notice()
+          job.set({ kind: 'good', slow: true, title: `Deleted “${s.name}”`, undo() { keepSets(g.id, [...setsOf(g.id).filter(o => o.name !== s.name), s]); draw(); job.close() } })
+        } }, icon('trash')))
+    }))
+    label()
+  }
+  draw()
+  return [
+    el('h2', {}, 'Mod sets'),
+    el('p', {}, 'A set remembers which mods are on and which are off, so you can switch between them in one go. Mods you add later stay how they are.'),
+    rows, el('h3', {}, 'Save what\'s on now'), form,
+    el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Close')),
+  ]
+})
 
 /** The mods folder, or with `own` the one the game is installed in. */
 async function pickFolder(reset, own = false, game = view.game) {
@@ -467,18 +533,29 @@ function details(m, c) {
         el('button', { onclick: () => remove(m) }, icon('trash'), 'Move to trash'))].filter(Boolean))
     sheet.showModal()
   }
-  // The card's plate or photo grows into the sheet.
+  // The card's plate or photo grows into the sheet. Not on Linux: WebKitGTK 2.50 crashes on it when
+  // its DMA-BUF renderer is off, which people do to get around NVIDIA trouble.
   const art = $('.plate, .pic', c.node)
-  if (!document.startViewTransition || calm.matches) return fill()
+  if (!document.startViewTransition || calm.matches || navigator.platform.startsWith('Linux')) return fill()
   art.style.viewTransitionName = 'art'
   document.startViewTransition(() => { art.style.viewTransitionName = ''; fill() })
 }
 
 async function remove(m) {
+  const { label } = m, what = { game: view.game, rel: m.rel, enabled: m.enabled }
   try {
-    await invoke('remove', { game: view.game, rel: m.rel, enabled: m.enabled })
+    const undoable = await invoke('remove', what), job = notice()
     $('#sheet').close()
-    notice().set({ kind: 'good', icon: 'trash', title: `${m.label} is in the trash` })
+    const undo = async () => {
+      job.set({ kind: 'busy', icon: 'trash', title: `Bringing back ${label}` })
+      try {
+        await invoke('restore', what)
+        await load()
+        job.set({ kind: 'good', title: `${label} is back` })
+        autoSync(true)
+      } catch (e) { job.close(); oops(e) }
+    }
+    job.set({ kind: 'good', icon: 'trash', slow: undoable, title: `${label} is in the trash`, undo: undoable && undo })
     await load()
     autoSync(true)
   } catch (e) { oops(e) }
@@ -639,6 +716,8 @@ function menu() {
     return n > 1 && item(`Switch ${on ? 'on' : 'off'} ${n} ${what}${view.find ? ' found' : ''}`, () => toggleAll(on))
   }
   $('#menu').replaceChildren(...[
+    ...setsOf(g.id).slice(0, 6).map(s => item(`Use “${s.name}”`, () => useSet(s))),
+    g.mods.length > 0 && item('Mod sets', setsSheet),
     all(false), all(true),
     g.folder && item('Open mods folder', () => open('folder')),
     item('Change mods folder', () => pickFolder(false)),
