@@ -1,18 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod devices;
+mod link;
 mod mods;
 #[cfg(target_os = "linux")]
 mod shortcuts;
 
-use mods::{Answers, Candidate, Item, Outcome, R, ini_get};
+use mods::{Answers, Candidate, Item, Outcome, R, busy, ini_get};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use tauri::http::{Response, header};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, Window};
+use tauri::{AppHandle, Manager, WebviewWindow, Window};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -118,12 +119,6 @@ fn native_path(p: &str, drive_c: Option<&Path>) -> PathBuf {
     if drive.eq_ignore_ascii_case("z") { Path::new("/").join(rest) } else { c.join(rest) }
 }
 
-/// Changes to mod files happen one at a time.
-static BUSY: Mutex<()> = Mutex::new(());
-fn busy() -> MutexGuard<'static, ()> {
-    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn need_mods(app: &AppHandle, id: &str) -> R<PathBuf> {
     let g = game(id)?;
     mods_dir(app, g).ok_or_else(|| format!("{} has no mods folder yet. Start the game once so it can make one.", g.name))
@@ -214,7 +209,7 @@ fn pick_folder(window: Window, game: &str, reset: bool) -> R<bool> {
     Ok(true)
 }
 
-/// `what` is "play", "store", "site", "folder", or a mod to show in the file manager.
+/// `what` is "play", "store", "site", "folder", "keyboard" (Steam's, on the screen), or a mod to show in the file manager.
 #[tauri::command(async)]
 fn open(app: AppHandle, game: &str, what: &str, enabled: bool) -> R<()> {
     let g = self::game(game)?;
@@ -222,6 +217,7 @@ fn open(app: AppHandle, game: &str, what: &str, enabled: bool) -> R<()> {
         "play" => launch(&app, &format!("steam://rungameid/{}", g.appid)),
         "store" => launch(&app, &format!("steam://install/{}", g.appid)),
         "site" => launch(&app, g.site),
+        "keyboard" => launch(&app, "steam://open/keyboard"),
         "folder" => {
             let dir = need_mods(&app, game)?;
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -304,6 +300,21 @@ fn art(app: &AppHandle, path: &str) -> Option<(Vec<u8>, &'static str)> {
     }
 }
 
+/// Makes the window fit a small screen like the Steam Deck's, 1280 by 800.
+fn fit(window: &WebviewWindow) {
+    if devices::game_mode() {
+        let _ = window.set_fullscreen(true);
+        // Everything is meant for a desk. On a Deck that's read from further away, on 7 inches.
+        if devices::is_deck() {
+            let _ = window.set_zoom(1.25);
+        }
+    } else if let (Ok(Some(screen)), Ok(size)) = (window.current_monitor(), window.outer_size())
+        && (screen.size().width <= size.width || screen.size().height <= size.height)
+    {
+        let _ = window.maximize();
+    }
+}
+
 fn main() {
     // WebKit on NVIDIA under Wayland dies at startup with "Error 71 (Protocol error)" unless the
     // driver's explicit sync is off. Other drivers ignore this, and it keeps GPU rendering.
@@ -326,10 +337,17 @@ fn main() {
                 });
             });
         })
-        .setup(|_app| {
+        .manage(devices::state())
+        .setup(|app| {
+            if let Err(e) = devices::start(app.handle()) {
+                eprintln!("Couldn't start syncing: {e}");
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                fit(&window);
+            }
             #[cfg(target_os = "linux")]
             {
-                let app = _app.handle().clone();
+                let app = app.handle().clone();
                 std::thread::spawn(move || {
                     if let Err(e) = shortcuts::refresh(&app) {
                         eprintln!("Couldn't update the menu entry: {e}");
@@ -339,7 +357,9 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            status, set_enabled, remove, install, downloads, pick_files, pick_folder, open, find_update, install_update
+            status, set_enabled, remove, install, downloads, pick_files, pick_folder, open, find_update, install_update,
+            devices::devices, devices::set_hosting, devices::set_by_hand, devices::forget, devices::find_hosts, devices::pair,
+            devices::pair_answer, devices::sync, devices::stop_sync, devices::add_to_steam
         ])
         .run(tauri::generate_context!())
         .expect("couldn't start Baffle");

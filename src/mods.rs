@@ -11,8 +11,11 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
+
+pub mod sync;
 
 pub type R<T> = Result<T, String>;
 
@@ -23,6 +26,12 @@ const PACKAGE_TARGETS: [&str; 8] = [
 ];
 const DOCS: [&str; 10] = ["txt", "md", "url", "pdf", "nfo", "jpg", "jpeg", "png", "db", "html"];
 const MAX_READ: u64 = 128 << 20;
+
+/// Changes to mod files happen one at a time.
+pub fn busy() -> MutexGuard<'static, ()> {
+    static BUSY: Mutex<()> = Mutex::new(());
+    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Serialize)]
 pub struct Item {
@@ -372,24 +381,28 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
         return Ok(Outcome { conflicts: conflicts.into_iter().collect(), ..Default::default() });
     }
 
+    let new = plan.files.iter().map(|(from, to)| (from.clone(), mods.join(to))).collect();
+    let note = swap(mods, old, new, &format!("Replaced by {name}"))?;
+    Ok(Outcome { installed: plan.files.iter().map(|(_, to)| slashes(to)).collect(), note, ..Default::default() })
+}
+
+/// Puts the `new` files in place of the `old` ones. Those go to the trash together, in a folder
+/// called `label`. Returns a note when they had to stay out of it.
+fn swap(mods: &Path, old: BTreeSet<PathBuf>, new: Vec<(PathBuf, PathBuf)>, label: &str) -> R<Option<String>> {
+    let home = mods.parent().ok_or("The mods folder can't be a drive root")?;
     let backup = (1..)
-        .map(|n| home.join(format!("Replaced by {name}{}", if n > 1 { format!(" ({n})") } else { String::new() })))
+        .map(|n| home.join(format!("{label}{}", if n > 1 { format!(" ({n})") } else { String::new() })))
         .find(|p| !p.exists())
         .unwrap();
     let mut moves: Vec<_> =
         old.into_iter().map(|f| { let to = backup.join(f.strip_prefix(home).unwrap_or(&f)); (f, to) }).collect();
-    moves.extend(plan.files.iter().map(|(from, to)| (from.clone(), mods.join(to))));
+    moves.extend(new);
     if let Err(e) = commit(&moves) {
         remove_empty(&backup);
         return Err(e);
     }
     remove_empty(&disabled_root(mods));
-
-    let mut done = Outcome { installed: plan.files.iter().map(|(_, to)| slashes(to)).collect(), ..Default::default() };
-    if backup.exists() && to_trash(&backup).is_err() {
-        done.note = Some(format!("The old version is in {}", backup.display()));
-    }
-    Ok(done)
+    Ok((backup.exists() && to_trash(&backup).is_err()).then(|| format!("The old version is in {}", backup.display())))
 }
 
 /// Work out where each file goes. Order matters: an archive already laid out like the mods folder
