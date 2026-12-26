@@ -242,9 +242,13 @@ pub fn base(here: &Units, host: &Units, steps: &[(String, Step)], failed: &BTree
 /// Where files wait until a unit is complete. Next to the mods folder, so putting them in place is
 /// a rename. A second Baffle can be syncing too, so each has its own.
 pub fn staging(mods: &Path) -> R<Staging> {
+    stage(mods, ".baffle-sync")
+}
+/// With a name of its own for each kind of work, so an import and a sync don't mix up their files.
+pub fn stage(mods: &Path, prefix: &str) -> R<Staging> {
     let home = mods.parent().ok_or("The mods folder can't be a drive root")?;
-    sweep(home, ".baffle-sync");
-    let dir = Staging(home.join(format!(".baffle-sync-{}", std::process::id())));
+    sweep(home, prefix);
+    let dir = Staging(home.join(format!("{prefix}-{}", std::process::id())));
     let _ = fs::remove_dir_all(&dir.0);
     fs::create_dir_all(&dir.0).map_err(|e| format!("Can't write to {}: {e}", dir.0.display()))?;
     Ok(dir)

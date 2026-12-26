@@ -198,6 +198,10 @@ dialog .state { display: flex; align-items: center; justify-content: space-betwe
 .row button { height: 34px }
 .row input { appearance: none; flex: none; width: 18px; height: 18px; border-radius: 9px; border: 2px solid var(--dim); transition: border .2s }
 .row input:checked { border: 6px solid var(--accent) }
+.row input[type=checkbox] { border-radius: 6px }
+.row:has(input:disabled) { opacity: .55 }
+.pair { display: flex; gap: 8px }
+.pair button { flex: 1 }
 .field { display: flex; gap: 8px; align-items: center; height: 40px; padding: 0 12px; border-radius: 11px; background: var(--ground); color: var(--dim) }
 .field:focus-within { outline: 2px solid var(--lift); color: var(--ink) }
 
