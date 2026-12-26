@@ -5,16 +5,18 @@
 //! that either all happen or are undone.
 
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 use zip::ZipArchive;
 
+mod detect;
+pub mod game;
 pub mod sync;
 
 pub type R<T> = Result<T, String>;
@@ -48,6 +50,9 @@ pub struct Item {
     pub added: u64,
     #[serde(flatten)]
     pub meta: Meta,
+    /// For mods in the game's own folder: their files, and what Steam's launch options have to say.
+    pub path: Option<String>,
+    pub launch: Option<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -136,20 +141,26 @@ fn is_doc(p: &Path) -> bool {
 fn item(base: &Path, path: &Path, category: &'static str, enabled: bool) -> Item {
     let rel = path.strip_prefix(base).unwrap_or(path);
     let parts: Vec<_> = rel.iter().map(|c| c.to_string_lossy().into_owned()).collect();
-    let info = path.metadata().ok();
     Item {
         category,
         name: if path.is_dir() { parts.last().cloned().unwrap_or_default() } else { stem(path) },
         target: (category == "paints" && parts.len() >= 3).then(|| parts[parts.len() - 3].clone()),
         enabled,
         size: files_under(path).iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum(),
-        added: info
-            .and_then(|m| m.created().or(m.modified()).ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs()),
+        added: since(path),
+        path: None,
+        launch: None,
         meta: if category == "paints" { Meta::default() } else { Source::open(path).map(|mut s| s.meta()).unwrap_or_default() },
         rel: parts.join("/"),
     }
+}
+
+/// When it got here, in seconds since 1970.
+fn since(path: &Path) -> u64 {
+    path.metadata().ok()
+        .and_then(|m| m.created().or(m.modified()).ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 // ---------------------------------------------------------------- names and pictures
@@ -292,21 +303,26 @@ fn to_trash(path: &Path) -> Result<(), trash::Error> {
 
 #[derive(Serialize, Default, Debug)]
 pub struct Outcome {
-    /// Files now in place, as paths below the mods folder.
+    /// Files now in place, as paths below the mods folder, and "game:" with the name of a mod in
+    /// the game's own folder.
     pub installed: Vec<String>,
     /// Already there. Nothing was changed; install again with `replace`.
     pub conflicts: Vec<String>,
     /// The files don't say where they go. Nothing was changed; install again with an answer.
     pub ask: Option<Ask>,
     pub note: Option<String>,
+    /// What Steam's launch options have to say for this to work.
+    pub launch: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
 pub struct Ask {
-    /// "paint" or "package"
+    /// "paint", "package", "place", "variant", or "game" when the game's own folder isn't known.
     pub kind: &'static str,
     pub files: Vec<String>,
     pub options: Vec<String>,
+    /// The rest can be installed without these.
+    pub skip: bool,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -314,211 +330,204 @@ pub struct Ask {
 pub struct Answers {
     pub paint: Option<String>,
     pub package: Option<String>,
+    pub place: Option<String>,
+    pub variants: Vec<String>,
     pub replace: bool,
 }
 
-#[derive(Default)]
-struct Plan {
-    /// (staged file, path below the mods folder)
-    files: Vec<(PathBuf, PathBuf)>,
-    /// Track folders, which replace the old version whole.
-    tracks: Vec<PathBuf>,
-    ask: Option<Ask>,
+/// What was unpacked for a question, so the answer doesn't have to unpack it again.
+struct Unpacked {
+    src: PathBuf,
+    stamp: (u64, u64),
+    stage: TempDir,
+    /// Archives inside it that wouldn't open, and why.
+    failed: BTreeMap<PathBuf, String>,
+}
+static UNPACKED: Mutex<Option<Unpacked>> = Mutex::new(None);
+
+fn unpacked() -> MutexGuard<'static, Option<Unpacked>> {
+    UNPACKED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The question was cancelled, so what was unpacked for it can go.
+pub fn forget_unpacked() {
+    *unpacked() = None;
+}
+
+/// Unpacks `src` next to the mods folder, so moving into place is a rename and never half a copy.
+fn unpack(home: &Path, src: &Path, name: &str) -> R<Unpacked> {
+    let stamp = sync::stamp(src).unwrap_or_default();
+    let mut last = unpacked().take();
+    if let Some(u) = last.take_if(|u| !src.is_dir() && u.src == src && u.stamp == stamp && u.stage.0.parent() == Some(home)) {
+        return Ok(u);
+    }
+    drop(last);
+    // Left by a Baffle that was killed halfway. A newer one may be in use by another copy.
+    for old in children(home).iter().filter(|p| file_name(p).starts_with(STAGING)) {
+        let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(24 * 3600)) { let _ = fs::remove_dir_all(old); }
+    }
+    let stage = TempDir(home.join(format!("{STAGING}{}", std::process::id())));
+    let _ = fs::remove_dir_all(&stage.0);
+    let new = stage.0.join("new");
+    fs::create_dir_all(&new).map_err(|e| format!("Can't write to {}: {e}", home.display()))?;
+    if src.is_dir() {
+        copy_tree(src, &new).map_err(|e| format!("Couldn't copy {name}: {e}"))?;
+    } else if detect::any_ext(src, &detect::ARCHIVES) {
+        extract(src, &new).map_err(|e| format!("Couldn't unpack {}: {e}", file_name(src)))?;
+    } else {
+        fs::copy(src, new.join(file_name(src))).map_err(|e| format!("Couldn't copy {name}: {e}"))?;
+    }
+
+    // A pack of archives. Three deep is enough for real ones, and ends for a hostile one.
+    let mut failed = BTreeMap::new();
+    for _ in 0..3 {
+        let inner: Vec<_> = detect::nested(&new, name).into_iter().filter(|a| !failed.contains_key(a)).collect();
+        if inner.is_empty() { break }
+        for a in inner {
+            let to = (1..).map(|n| a.with_file_name(if n > 1 { format!("{} ({n})", stem(&a)) } else { stem(&a) })).find(|p| !p.exists()).unwrap();
+            match fs::create_dir(&to).map_err(|e| e.to_string()).and_then(|_| extract(&a, &to)) {
+                Ok(()) => { let _ = fs::remove_file(&a); }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&to);
+                    failed.insert(a, e);
+                }
+            }
+        }
+    }
+    Ok(Unpacked { src: src.to_path_buf(), stamp, stage, failed })
+}
+const STAGING: &str = ".baffle-staging-";
+
+/// bsdtar refuses absolute paths and `..` by default, so a hostile archive stays in there.
+fn extract(archive: &Path, to: &Path) -> R<()> {
+    bsdtar(&["-xf".as_ref(), archive.as_os_str(), "-C".as_ref(), to.as_os_str()]).map(|_| ())
 }
 
 /// `stock` is the folder the game is installed in, if it is.
 pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers) -> R<Outcome> {
     let name = if src.is_dir() { file_name(src) } else { stem(src) };
     let home = mods.parent().ok_or("The mods folder can't be a drive root")?;
-    // Staged next to the mods folder, so moving into place is a rename and never half a copy.
-    // ponytail: answering a question unpacks the archive again. Keep the staging folder between
-    // calls if that gets slow on multi-GB packs.
-    let stage = TempDir(home.join(format!(".baffle-staging-{}", std::process::id())));
-    let _ = fs::remove_dir_all(&stage.0);
-    let unpacked = stage.0.join("new");
-    fs::create_dir_all(&unpacked).map_err(|e| format!("Can't write to {}: {e}", home.display()))?;
-    if src.is_dir() {
-        copy_tree(src, &unpacked).map_err(|e| format!("Couldn't copy {name}: {e}"))?;
-    } else if has_ext(src, "pkz") || has_ext(src, "pnt") {
-        fs::copy(src, unpacked.join(file_name(src))).map_err(|e| format!("Couldn't copy {name}: {e}"))?;
-    } else if !["zip", "rar", "7z"].iter().any(|e| has_ext(src, e)) {
-        return Err(format!("{} isn't a mod. Use a zip, rar, 7z, pkz, pnt or a folder.", file_name(src)));
-    } else {
-        // bsdtar refuses absolute paths and `..` by default, so a hostile archive stays in here.
-        bsdtar(&["-xf".as_ref(), src.as_os_str(), "-C".as_ref(), unpacked.as_os_str()])
-            .map_err(|e| format!("Couldn't unpack {}: {e}", file_name(src)))?;
-    }
-
-    let mut plan = plan(&unpacked, &name, answers, || paint_targets(mods, stock))?;
+    let up = unpack(home, src, &name)?;
+    let root = up.stage.0.join("new");
+    let mut plan = detect::plan(&root, &name, answers, stock, || paint_targets(mods, stock))
+        .map_err(|e| up.failed.iter().next().map_or(e, |(a, why)| format!("Couldn't unpack {}: {why}", file_name(a))))?;
+    // Keeps it unpacked for the answer.
+    let later = |up: Unpacked, out: Outcome| { *unpacked() = Some(up); Ok(out) };
     if plan.ask.is_some() {
-        return Ok(Outcome { ask: plan.ask, ..Default::default() });
+        return later(up, Outcome { ask: plan.ask, ..Default::default() });
+    }
+    if !plan.game.is_empty() && stock.is_none() {
+        let files = plan.game.iter().map(|(f, _)| file_name(f)).collect();
+        return later(up, Outcome { ask: Some(Ask { kind: "game", files, options: vec![], skip: false }), ..Default::default() });
     }
     for (_, to) in &mut plan.files {
         *to = resolve(mods, to).strip_prefix(mods).map(Path::to_path_buf).unwrap_or(to.clone());
     }
 
     // What the new files would land on, in either folder.
-    let mut old = BTreeSet::new();
+    // By lowercase path on Windows, where Foo.ini and foo.ini are one file.
+    let mut old = BTreeMap::new();
+    let key = |p: &Path| if cfg!(windows) { p.to_string_lossy().to_lowercase() } else { p.to_string_lossy().into_owned() };
     let mut conflicts = BTreeSet::new();
     for enabled in [true, false] {
-        let base = root(mods, enabled);
+        let base = self::root(mods, enabled);
         for t in &plan.tracks {
             let there = files_under(&resolve(&base, t));
             if !there.is_empty() {
                 conflicts.insert(slashes(t));
-                old.extend(there);
+                old.extend(there.into_iter().map(|f| (key(&f), f)));
             }
         }
         for (_, to) in &plan.files {
-            let there = base.join(to);
+            let there = resolve(&base, to);
             if there.is_file() {
                 conflicts.insert(plan.tracks.iter().find(|t| to.starts_with(t)).map_or_else(|| unit(to), |t| slashes(t)));
-                old.insert(there);
+                old.entry(key(&there)).or_insert(there);
             }
         }
     }
+    let game = stock.filter(|_| !plan.game.is_empty()).map(|s| (s, game::name_of(plan.game.iter().map(|(_, to)| to.as_path()), detect::clean(&name))));
+    if let Some((stock, name)) = &game {
+        conflicts.extend(game::conflicts(stock, name, &plan.game));
+    }
     if !conflicts.is_empty() && !answers.replace {
-        return Ok(Outcome { conflicts: conflicts.into_iter().collect(), ..Default::default() });
+        return later(up, Outcome { conflicts: conflicts.into_iter().collect(), ..Default::default() });
     }
 
-    let new = plan.files.iter().map(|(from, to)| (from.clone(), mods.join(to))).collect();
-    let note = swap(mods, old, new, &format!("Replaced by {name}"))?;
-    Ok(Outcome { installed: plan.files.iter().map(|(_, to)| slashes(to)).collect(), note, ..Default::default() })
+    let old = old.into_values().collect();
+    let label = format!("Replaced by {name}");
+    let new: Vec<_> = plan.files.iter().map(|(from, to)| (from.clone(), mods.join(to))).collect();
+    let mut installed: Vec<_> = plan.files.iter().map(|(_, to)| slashes(to)).collect();
+    let mut notes = vec![];
+    let mut launch = None;
+    if let Some((stock, name)) = game {
+        // Both folders in one go, so a mod is never half there.
+        let (bin, mut moves) = clear(mods, old, &label)?;
+        moves.extend(new);
+        let change = game::install(stock, &name, &plan.game, &label)?;
+        if !change.originals.is_empty() {
+            notes.push(format!("It replaces {} of the game's own files. Switch it off to get them back.", change.originals.len()));
+        }
+        notes.extend(change.done(stock, moves, vec![bin])?);
+        installed.push(format!("{}{name}", game::PREFIX));
+        if cfg!(target_os = "linux") {
+            let files: Vec<_> = plan.game.iter().map(|(_, to)| slashes(to)).collect();
+            launch = game::launch_options(files.iter().map(String::as_str));
+        }
+    } else {
+        notes.extend(swap(mods, old, new, &label)?);
+    }
+    remove_empty(&disabled_root(mods));
+    notes.extend(up.failed.iter().map(|(a, why)| format!("Couldn't unpack {}: {why}", file_name(a))));
+    let left: Vec<_> = plan.left.iter().filter(|f| !up.failed.contains_key(*f)).map(|f| file_name(f)).collect();
+    if let [first, rest @ ..] = &left[..] {
+        notes.push(format!("Left out {first}{}, which the game doesn't use", if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) }));
+    }
+    Ok(Outcome { installed, note: (!notes.is_empty()).then(|| notes.join("\n")), launch, ..Default::default() })
+}
+
+/// A new folder in `home` for what gets replaced, on its way to the trash.
+fn bin(home: &Path, label: &str) -> PathBuf {
+    (1..)
+        .map(|n| home.join(format!("{label}{}", if n > 1 { format!(" ({n})") } else { String::new() })))
+        .find(|p| !p.exists())
+        .unwrap()
+}
+
+type Moves = Vec<(PathBuf, PathBuf)>;
+
+/// The moves that take the `old` files away, and where to.
+fn clear(mods: &Path, old: BTreeSet<PathBuf>, label: &str) -> R<(PathBuf, Moves)> {
+    let home = mods.parent().ok_or("The mods folder can't be a drive root")?;
+    let bin = bin(home, label);
+    let moves = old.into_iter().map(|f| { let to = bin.join(f.strip_prefix(home).unwrap_or(&f)); (f, to) }).collect();
+    Ok((bin, moves))
+}
+
+/// Does all of the moves or none, and sends the bins to the trash. Returns a note when they had to
+/// stay out of it.
+fn finish(moves: &[(PathBuf, PathBuf)], bins: Vec<PathBuf>) -> R<Option<String>> {
+    if let Err(e) = commit(moves) {
+        bins.iter().for_each(|b| remove_empty(b));
+        return Err(e);
+    }
+    let kept: Vec<_> = bins.iter().filter(|b| b.exists() && to_trash(b).is_err()).map(|b| b.display().to_string()).collect();
+    Ok((!kept.is_empty()).then(|| format!("The old version is in {}", kept.join(" and "))))
 }
 
 /// Puts the `new` files in place of the `old` ones. Those go to the trash together, in a folder
 /// called `label`. Returns a note when they had to stay out of it.
 fn swap(mods: &Path, old: BTreeSet<PathBuf>, new: Vec<(PathBuf, PathBuf)>, label: &str) -> R<Option<String>> {
-    let home = mods.parent().ok_or("The mods folder can't be a drive root")?;
-    let backup = (1..)
-        .map(|n| home.join(format!("{label}{}", if n > 1 { format!(" ({n})") } else { String::new() })))
-        .find(|p| !p.exists())
-        .unwrap();
-    let mut moves: Vec<_> =
-        old.into_iter().map(|f| { let to = backup.join(f.strip_prefix(home).unwrap_or(&f)); (f, to) }).collect();
+    let (bin, mut moves) = clear(mods, old, label)?;
     moves.extend(new);
-    if let Err(e) = commit(&moves) {
-        remove_empty(&backup);
-        return Err(e);
-    }
+    let note = finish(&moves, vec![bin])?;
     remove_empty(&disabled_root(mods));
-    Ok((backup.exists() && to_trash(&backup).is_err()).then(|| format!("The old version is in {}", backup.display())))
-}
-
-/// Work out where each file goes. Order matters: an archive already laid out like the mods folder
-/// wins, then track, bike and tyre folders, then loose .pkz and .pnt files.
-fn plan(root: &Path, name: &str, answers: &Answers, targets: impl Fn() -> Vec<String>) -> R<Plan> {
-    // No links: a hostile archive could point one at your own files.
-    let files: Vec<_> = files_under(root).into_iter().filter(|f| f.symlink_metadata().is_ok_and(|m| m.is_file())).collect();
-    let mut dirs: Vec<PathBuf> = vec![root.to_path_buf()];
-    dirs.extend(files.iter().flat_map(|f| f.ancestors().skip(1).take_while(|a| *a != root)).map(Path::to_path_buf));
-    dirs.sort_by_key(|d| (d.components().count(), d.clone()));
-    dirs.dedup();
-    let mut plan = Plan::default();
-
-    // 1. mods/tracks/..., bikes/..., Rider/...: copy as laid out, category in lowercase.
-    //    ponytail: an archive with several variants ("Option A/mods", "Option B/mods") installs
-    //    the first. Ask which one if that turns up.
-    let holds = |d: &Path, ext: &str| files.iter().any(|f| f.parent() == Some(d) && has_ext(f, ext));
-    let is_track = |d: &Path| holds(d, "map") && holds(d, "ini");
-    let is_cat = |d: &Path| d.file_name().and_then(category).is_some();
-    if let Some(base) = dirs.iter().find(|b| dirs.iter().any(|d| d.parent() == Some(b) && is_cat(d))) {
-        for f in &files {
-            let Ok(rel) = f.strip_prefix(base) else { continue };
-            let mut parts = rel.components();
-            let Some(cat) = parts.next().and_then(|c| category(c.as_os_str())) else { continue };
-            if parts.as_path() != Path::new("") && !(parts.as_path().components().count() == 1 && is_doc(f)) {
-                plan.files.push((f.clone(), Path::new(cat).join(parts.as_path())));
-            }
-        }
-        for d in dirs.iter().filter(|d| is_track(d)) {
-            let Ok(rel) = d.strip_prefix(base) else { continue };
-            let mut parts = rel.components();
-            if parts.next().and_then(|c| category(c.as_os_str())) == Some("tracks") && parts.next().is_some() {
-                let dest = Path::new("tracks").join(rel.components().skip(1).collect::<PathBuf>());
-                if !plan.tracks.iter().any(|t| dest.starts_with(t)) {
-                    plan.tracks.push(dest);
-                }
-            }
-        }
-        return if plan.files.is_empty() { Err("The folders in it are empty".into()) } else { Ok(plan) };
-    }
-
-    // 2. Whole folders. A track's layout subfolders reuse its .map and sky files, so the folder
-    //    stays together. An archive with no top folder gives the folder its name.
-    let mut taken: Vec<&PathBuf> = vec![];
-    for d in &dirs {
-        let cat = if is_track(d) { "tracks" }
-            else if holds(d, "hrc") && holds(d, "engn") { "bikes" }
-            else if holds(d, "tyre") { "tyres" }
-            else { continue };
-        if taken.iter().any(|t| d.starts_with(t)) {
-            continue;
-        }
-        taken.push(d);
-        let dest = Path::new(cat).join(if d == root { OsStr::new(name) } else { d.file_name().unwrap() });
-        for f in files.iter().filter(|f| f.starts_with(d)) {
-            plan.files.push((f.clone(), dest.join(f.strip_prefix(d).unwrap())));
-        }
-        if cat == "tracks" {
-            plan.tracks.push(dest);
-        }
-    }
-
-    // 3. Loose packages and paints.
-    let (mut unknown_paints, mut unknown_packages) = (vec![], vec![]);
-    let mut known = None;
-    for f in files.iter().filter(|f| !taken.iter().any(|t| f.starts_with(t))) {
-        let dest = if has_ext(f, "pkz") {
-            let dest = package_kind(f).or(answers.package.as_deref());
-            if dest.is_none() { unknown_packages.push(file_name(f)) }
-            dest.map(PathBuf::from)
-        } else if has_ext(f, "pnt") {
-            // "<bike>/paints/foo.pnt" names its target when that bike is installed.
-            let owner = f.parent().filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("paints")))
-                .and_then(|p| p.parent()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-            let known = known.get_or_insert_with(&targets);
-            let dest = owner
-                .and_then(|o| known.iter().find(|t| t.split('/').nth_back(1).is_some_and(|n| n.eq_ignore_ascii_case(&o))).cloned())
-                .or(answers.paint.clone());
-            if dest.is_none() { unknown_paints.push(file_name(f)) }
-            dest.map(PathBuf::from)
-        } else {
-            continue;
-        };
-        if let Some(dest) = dest {
-            let ok = dest.components().all(|c| matches!(c, Component::Normal(_)))
-                && dest.iter().next().and_then(category).is_some();
-            if !ok { return Err("That isn't a place mods can go".into()); }
-            plan.files.push((f.clone(), dest.join(f.file_name().unwrap())));
-        }
-    }
-    if !unknown_packages.is_empty() {
-        let options = PACKAGE_TARGETS.map(String::from).to_vec();
-        plan.ask = Some(Ask { kind: "package", files: unknown_packages, options });
-    } else if !unknown_paints.is_empty() {
-        plan.ask = Some(Ask { kind: "paint", files: unknown_paints, options: known.unwrap_or_default() });
-    } else if plan.files.is_empty() {
-        let nested = files.iter().find(|f| ["zip", "rar", "7z"].iter().any(|e| has_ext(f, e)));
-        return Err(match nested {
-            Some(f) => format!("There's another archive inside ({}). Unpack this one and drop that in.", file_name(f)),
-            None => "No bikes, tracks, paints or gear found in it".into(),
-        });
-    }
-    Ok(plan)
+    Ok(note)
 }
 
 fn category(name: &OsStr) -> Option<&'static str> {
     CATEGORIES.into_iter().find(|c| name.eq_ignore_ascii_case(c))
-}
-
-/// What a .pkz holds, or None if it is encrypted or nothing in it is recognised.
-fn package_kind(pkz: &Path) -> Option<&'static str> {
-    let names = Source::open(pkz)?.names();
-    let any = |ext: &str| names.iter().any(|n| has_ext(Path::new(n), ext));
-    if any("map") { Some("tracks") } else if any("engn") { Some("bikes") } else if any("tyre") { Some("tyres") }
-    else if names.iter().any(|n| n.to_ascii_lowercase().ends_with("helmet.edf")) { Some("rider/helmets") }
-    else { None }
 }
 
 /// Every place a paint can go: installed mods, the game's own bikes and gear, and paint folders
@@ -527,8 +536,8 @@ fn paint_targets(mods: &Path, stock: Option<&Path>) -> Vec<String> {
     let mut out = BTreeSet::new();
     let mut add = |owner: &str| {
         out.insert(format!("{owner}/paints"));
-        if owner.starts_with("rider/riders/") {
-            out.insert(format!("{owner}/gloves"));
+        for (gear, more) in [("rider/riders/", "gloves"), ("rider/helmets/", "goggles")] {
+            if owner.starts_with(gear) { out.insert(format!("{owner}/{more}")); }
         }
     };
     for i in list(mods) {
@@ -556,21 +565,31 @@ fn paint_targets(mods: &Path, stock: Option<&Path>) -> Vec<String> {
 #[derive(Serialize)]
 pub struct Candidate { pub path: PathBuf, pub name: String, pub size: u64, pub added: u64 }
 
-/// Archives in the downloads folder (and one folder down) that hold PiBoSo files, newest first.
-pub fn candidates(downloads: &Path) -> Vec<Candidate> {
-    let tops = children(downloads);
-    let mut out: Vec<_> = tops.iter().filter(|p| p.is_dir()).flat_map(|d| children(d)).chain(tops.iter().cloned())
-        .filter(|p| p.is_file())
-        .filter(|p| {
-            has_ext(p, "pkz") || has_ext(p, "pnt") || ["zip", "rar", "7z"].iter().any(|e| has_ext(p, e))
-                && bsdtar(&["-tf".as_ref(), p.as_os_str()]).is_ok_and(|names| {
-                    names.lines().any(|n| ["pkz", "pnt", "edf", "hrc", "trh", "tyre"].iter().any(|e| has_ext(Path::new(n), e)))
-                })
-        })
+/// Archives in these folders (and one folder down) that hold files for these games, newest first.
+pub fn candidates(folders: &[PathBuf]) -> Vec<Candidate> {
+    /// What was in an archive the last time, by path, size and time. Reading a long list of big
+    /// ones takes a while.
+    static SEEN: Mutex<BTreeMap<(PathBuf, (u64, u64)), bool>> = Mutex::new(BTreeMap::new());
+    let mut paths = BTreeSet::new();
+    for folder in folders {
+        let tops = children(folder);
+        paths.extend(tops.iter().filter(|p| p.is_dir() && !p.is_symlink()).flat_map(|d| children(d)));
+        paths.extend(tops);
+    }
+    let mut out: Vec<_> = paths.into_iter()
         .filter_map(|p| {
-            let m = p.metadata().ok()?;
+            let archive = detect::any_ext(&p, &detect::ARCHIVES);
+            if !(archive || detect::any_ext(&p, &["pkz", "pnt", "dlo", "dli"])) { return None }
+            let m = p.metadata().ok().filter(|m| m.is_file())?;
+            let key = (p.clone(), sync::stamp(&p).ok()?);
+            let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied();
+            let ok = !archive || seen.unwrap_or_else(|| {
+                let ok = bsdtar(&["-tf".as_ref(), p.as_os_str()]).is_ok_and(|names| detect::looks_like_mod(&names));
+                SEEN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, ok);
+                ok
+            });
             let added = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-            Some(Candidate { name: file_name(&p), size: m.len(), added, path: p })
+            ok.then(|| Candidate { name: file_name(&p), size: m.len(), added, path: p })
         })
         .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.added));

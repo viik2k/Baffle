@@ -95,9 +95,9 @@ fn installs_every_common_layout() {
     for (name, files, want) in [
         ("laid-out.zip", &["Pack/Mods/Tracks/Foo/a.map", "Pack/Mods/bikes/B.pkz", "Pack/readme.txt"][..],
             &["mods/bikes/B.pkz", "mods/tracks/Foo/a.map"][..]),
-        ("No Top.zip", &["a.map", "a.ini", "Nat/b.ini"], &["mods/tracks/No Top/Nat/b.ini", "mods/tracks/No Top/a.ini", "mods/tracks/No Top/a.map"]),
-        ("two.zip", &["One/a.map", "One/a.ini", "Two/b.map", "Two/b.ini"],
-            &["mods/tracks/One/a.ini", "mods/tracks/One/a.map", "mods/tracks/Two/b.ini", "mods/tracks/Two/b.map"]),
+        ("No Top.zip", &["a.map", "a.ini", "Nat/b.ini"], &["mods/tracks/a/Nat/b.ini", "mods/tracks/a/a.ini", "mods/tracks/a/a.map"]),
+        ("two.zip", &["One/One.map", "One/One.ini", "Two v1.2/Two.map", "Two v1.2/Two.ini"],
+            &["mods/tracks/One/One.ini", "mods/tracks/One/One.map", "mods/tracks/Two/Two.ini", "mods/tracks/Two/Two.map"]),
         ("bike.zip", &["RC16/chassis.hrc", "RC16/v4.engn", "RC16/paints/x.pnt"],
             &["mods/bikes/RC16/chassis.hrc", "mods/bikes/RC16/paints/x.pnt", "mods/bikes/RC16/v4.engn"]),
     ] {
@@ -111,13 +111,13 @@ fn installs_every_common_layout() {
 
 #[test]
 fn replacing_a_track_leaves_no_old_files() {
-    let t = tree(&["mods.disabled/tracks/foo/a.map", "mods.disabled/tracks/foo/a.ini", "mods.disabled/tracks/foo/stale.edf"]);
+    let t = tree(&["mods.disabled/tracks/foo/foo.map", "mods.disabled/tracks/foo/foo.ini", "mods.disabled/tracks/foo/stale.edf"]);
     let before = all(&t);
-    let zip = archive(&t, "v2.zip", &["Foo/a.map", "Foo/a.ini"]);
+    let zip = archive(&t, "v2.zip", &["Foo/Foo.map", "Foo/Foo.ini"]);
     assert_eq!(put(&t, &zip, Answers::default()).unwrap().conflicts, ["tracks/Foo"]);
     assert_eq!(all(&t), before);
     put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
-    assert_eq!(all(&t), ["mods/tracks/Foo/a.ini", "mods/tracks/Foo/a.map"]);
+    assert_eq!(all(&t), ["mods/tracks/Foo/Foo.ini", "mods/tracks/Foo/Foo.map"]);
     assert_eq!(children(&t.0).len(), 2, "staging and backup folders are gone: {:?}", children(&t.0));
 }
 
@@ -152,15 +152,213 @@ fn asks_where_paints_and_locked_packages_go() {
 }
 
 #[test]
-fn unrelated_archives_are_refused() {
+fn asks_about_what_it_doesnt_know() {
     let t = tree(&[]);
-    let zip = archive(&t, "site.zip", &["dist/app.js", "dist/app.js.map"]);
-    assert!(put(&t, &zip, Answers::default()).is_err());
-    let nested = archive(&t, "outer.zip", &["inner.rar"]);
-    assert!(put(&t, &nested, Answers::default()).unwrap_err().contains("inner.rar"));
-    add(&t.0, &["notes.txt"], "");
-    assert!(put(&t, &t.0.join("notes.txt"), Answers::default()).unwrap_err().contains("isn't a mod"));
+    let zip = archive(&t, "site.zip", &["dist/app.js", "dist/js/app.js.map"]);
+    let ask = put(&t, &zip, Answers::default()).unwrap().ask.unwrap();
+    assert_eq!((ask.kind, ask.files), ("place", vec!["app.js".to_owned(), "app.js.map".into()]));
+    for bad in ["../x", "game:../x", "game:elsewhere", "elsewhere"] {
+        assert!(put(&t, &zip, Answers { place: Some(bad.into()), ..Default::default() }).is_err(), "{bad}");
+    }
+    put(&t, &zip, Answers { place: Some("misc".into()), ..Default::default() }).unwrap();
+    assert_eq!(all(&t), ["mods/misc/dist/app.js", "mods/misc/dist/js/app.js.map"]);
+
+    add(&t.0, &["notes.txt", "x/sponsors.pak"], "");
+    assert!(put(&t, &t.0.join("notes.txt"), Answers::default()).unwrap_err().contains("only things to read"));
+    assert!(put(&t, &t.0.join("x"), Answers::default()).unwrap_err().contains("different game"));
+    forget_unpacked();
+}
+
+/// Zips the archives as `name`, in a folder called `dir`.
+fn pack(t: &TempDir, name: &str, dir: &str, archives: &[(&str, &[&str])]) -> PathBuf {
+    let from = tree(&[]);
+    fs::remove_dir(from.0.join("mods")).unwrap();
+    fs::create_dir_all(from.0.join(dir)).unwrap();
+    for (name, files) in archives { archive(&from, &format!("{dir}/{name}"), files); }
+    let zip = t.0.join(name);
+    bsdtar(&["-a".as_ref(), "-cf".as_ref(), zip.as_os_str(), "-C".as_ref(), from.0.as_os_str(), ".".as_ref()]).unwrap();
+    zip
+}
+
+#[test]
+fn installs_archives_inside_an_archive() {
+    let t = tree(&[]);
+    let zip = pack(&t, "helmets.zip", "helmets", &[
+        ("Airoh 2026.zip", &["Airoh 2026/helmet.edf", "Airoh 2026/Airoh 2026.ini", "Airoh 2026/paints/red.pnt"]),
+        ("AGV.zip", &["helmet.edf", "AGV.ini"]),
+        ("Locked.zip", &["Shoei.pkz"]),
+    ]);
+    let out = put(&t, &zip, Answers::default()).unwrap();
+    assert!(out.ask.is_none() && out.note.is_none(), "{out:?}");
+    assert_eq!(all(&t), [
+        "mods/rider/helmets/AGV/AGV.ini", "mods/rider/helmets/AGV/helmet.edf",
+        "mods/rider/helmets/Airoh 2026/Airoh 2026.ini", "mods/rider/helmets/Airoh 2026/helmet.edf", "mods/rider/helmets/Airoh 2026/paints/red.pnt",
+        "mods/rider/helmets/Shoei.pkz",
+    ]);
+    // An archive that belongs to a mod stays what it is, and one that won't open is mentioned.
+    let bike = archive(&t, "bike.zip", &["B/chassis.hrc", "B/v4.engn", "B/template.zip", "broken.rar"]);
+    let out = put(&t, &bike, Answers::default()).unwrap();
+    assert!(t.0.join("mods/bikes/B/template.zip").is_file());
+    assert!(out.note.unwrap().contains("broken.rar"));
+}
+
+#[test]
+fn asks_which_version_when_only_one_fits() {
+    let t = tree(&[]);
+    let zip = pack(&t, "v.zip", "Foo", &[
+        ("HD.zip", &["HD.map", "mods/bikes/B.pkz", "mods/misc/a.tga"]), ("Low.zip", &["Low.map", "mods/bikes/B.pkz"]),
+    ]);
+    // Both hold the same B.pkz, so there's nothing to choose.
+    assert!(put(&t, &zip, Answers::default()).unwrap().ask.is_none());
+
+    let src = tree(&["Pack/Part 1/mods/bikes/A.pkz"]);
+    add(&src.0, &["Pack/HD/mods/bikes/B.pkz", "Pack/Low/mods/bikes/B.pkz"], "");
+    let src = src.0.join("Pack");
+    assert_eq!(put(&t, &src, Answers::default()).unwrap().ask.unwrap().options, ["HD", "Low"]);
+    put(&t, &src, Answers { variants: vec!["Low".into()], replace: true, ..Default::default() }).unwrap();
+    assert!(t.0.join("mods/bikes/A.pkz").is_file());
+    assert!(fs::read_to_string(t.0.join("mods/bikes/B.pkz")).unwrap().contains("Low"));
+}
+
+// ---------------------------------------------------------------- the game's own folder
+
+/// A game folder beside the mods folder, with what the game ships.
+fn with_game() -> (TempDir, PathBuf) {
+    let t = tree(&["game/gpbikes.exe", "game/core.ini", "game/ui.pkz", "game/plugins/proxy64.dlo"]);
+    let game = t.0.join("game");
+    (t, game)
+}
+fn put_both(t: &TempDir, src: &Path, a: Answers) -> R<Outcome> {
+    install(&t.0.join("mods"), Some(&t.0.join("game")), src, &a)
+}
+fn game_files(t: &TempDir) -> Vec<String> {
+    let game = t.0.join("game");
+    files_under(&game).iter().map(|f| slashes(f.strip_prefix(&game).unwrap())).filter(|f| !f.starts_with(".baffle")).collect()
+}
+const STOCK: [&str; 4] = ["core.ini", "gpbikes.exe", "plugins/proxy64.dlo", "ui.pkz"];
+const PROJECT: [&str; 6] = [
+    "README.txt", "gpbikes/plugins/ProjectGPB2_cam64.dlo", "gpbikes/plugins/ProjectGPB2_core64.dlo", "gpbikes/plugins/ProjGPB2/shaders/a.frag",
+    "gpbikes/plugins/ProjGPB2/sounds/CREDITS.txt", "gpbikes/plugins/presets/GPB 1.ini",
+];
+
+#[test]
+fn a_plugin_installs_switches_off_and_goes_without_a_trace() {
+    let (t, game) = with_game();
+    let zip = archive(&t, "1794501261-projectgpb2-v2.zip", &PROJECT);
+    assert_eq!(install(&t.0.join("mods"), None, &zip, &Answers::default()).unwrap().ask.unwrap().kind, "game");
+    let out = put_both(&t, &zip, Answers::default()).unwrap();
+    assert_eq!(out.installed, ["game:ProjectGPB2"]);
+    assert!(out.note.is_none(), "{out:?}");
+    let on = game_files(&t);
+    assert_eq!(on.len(), STOCK.len() + 5);
     assert!(all(&t).is_empty());
+    let item = &game::list(&game)[0];
+    assert_eq!((item.rel.as_str(), item.name.as_str(), item.category, item.enabled), ("game:ProjectGPB2", "ProjectGPB2", "plugins", true));
+
+    // It writes its settings next to its own files. They stay when it's off, and through an update.
+    add(&game, &["plugins/ProjGPB2/ProjGPB2.ini"], "");
+    game::set_enabled(&game, "ProjectGPB2", false).unwrap();
+    assert_eq!(game_files(&t).len(), STOCK.len() + 1);
+    assert!(!game::list(&game)[0].enabled);
+    game::set_enabled(&game, "ProjectGPB2", true).unwrap();
+    assert_eq!(game_files(&t).len(), on.len() + 1);
+    let v3 = archive(&t, "projectgpb2-v3.zip", &PROJECT[..4]);
+    assert_eq!(put_both(&t, &v3, Answers::default()).unwrap().conflicts, ["game:ProjectGPB2"]);
+    put_both(&t, &v3, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(game::list(&game).len(), 1);
+    assert_eq!(game_files(&t).len(), STOCK.len() + 3 + 1);
+
+    game::remove(&game, "ProjectGPB2").unwrap();
+    assert_eq!(game_files(&t), STOCK);
+    assert!(!game.join(".baffle").exists() && !game.join("plugins/ProjGPB2").exists());
+    assert_eq!(children(&t.0).iter().filter(|p| p.is_dir()).count(), 2, "nothing is left next to them");
+}
+
+#[test]
+fn the_games_own_files_come_back() {
+    let (t, game) = with_game();
+    let read = |f: &str| fs::read_to_string(game.join(f)).unwrap();
+    let zip = archive(&t, "Menu.zip", &["ui.pkz", "ui/logo.tga", "misc/hud.tga"]);
+    let out = put_both(&t, &zip, Answers::default()).unwrap();
+    assert!(out.note.unwrap().contains("game's own files"));
+    assert_eq!(game_files(&t).len(), STOCK.len() + 2);
+    fs::write(game.join("ui.pkz"), "mod").unwrap(); // as if an update of the game put a new one there
+    game::set_enabled(&game, "Menu", false).unwrap();
+    assert_eq!((game_files(&t), read("ui.pkz")), (STOCK.map(String::from).to_vec(), "mod".into()));
+
+    let (t, game) = with_game();
+    let read = |f: &str| fs::read_to_string(game.join(f)).unwrap();
+    let from = tree(&["Menu/ui/logo.tga"]);
+    fs::write(from.0.join("Menu/ui.pkz"), "new menu").unwrap();
+    put_both(&t, &from.0.join("Menu"), Answers::default()).unwrap();
+    assert_eq!(read("ui.pkz"), "new menu");
+    game::set_enabled(&game, "Menu", false).unwrap();
+    assert_eq!(read("ui.pkz"), "game/ui.pkz");
+    game::set_enabled(&game, "Menu", true).unwrap();
+    assert_eq!(read("ui.pkz"), "new menu");
+    game::remove(&game, "Menu").unwrap();
+    assert_eq!((game_files(&t), read("ui.pkz")), (STOCK.map(String::from).to_vec(), "game/ui.pkz".into()));
+
+    let exe = archive(&t, "crack.zip", &["plugins/a64.dlo", "gpbikes.exe"]);
+    let out = put_both(&t, &exe, Answers::default()).unwrap();
+    assert!(out.note.unwrap().contains("gpbikes.exe"));
+    assert_eq!(read("gpbikes.exe"), "game/gpbikes.exe");
+}
+
+#[test]
+fn plugins_copied_in_by_hand_are_there_too() {
+    let (t, game) = with_game();
+    add(&game, &["plugins/mxbmrp3.dlo", "plugins/mxbmrp3_data/a.fnt"], "");
+    let names = |on: bool| game::list(&game).iter().filter(|i| i.enabled == on).map(|i| i.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(true), ["mxbmrp3"]);
+    let rel = game::list(&game)[0].rel[game::PREFIX.len()..].to_owned();
+    game::set_enabled(&game, &rel, false).unwrap();
+    assert!(!game.join("plugins/mxbmrp3.dlo").exists() && names(false) == ["mxbmrp3"]);
+    game::set_enabled(&game, &rel, true).unwrap(); // the UI may still know it by its file
+    // A new version, as the plugin and its folder with nothing around them.
+    let zip = archive(&t, "mxbmrp3-v2.zip", &["mxbmrp3.dlo", "mxbmrp3_data/a.fnt", "mxbmrp3_data/b.tga", "LICENSE"]);
+    assert!(!put_both(&t, &zip, Answers::default()).unwrap().conflicts.is_empty());
+    put_both(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(names(true), ["mxbmrp3"]);
+    assert!(game.join("plugins/mxbmrp3_data/b.tga").is_file() && !game.join("plugins/LICENSE").exists());
+    for id in ["../mods", "", "proxy64.dlo", "plugins/proxy64.dlo"] {
+        assert!(game::remove(&game, id).is_err(), "{id}");
+    }
+}
+
+#[test]
+fn two_mods_share_a_folder_of_the_game() {
+    let (t, game) = with_game();
+    put_both(&t, &archive(&t, "a.zip", &["plugins/Alpha64.dlo", "plugins/presets/one.ini", "plugins/presets/both.ini"]), Answers::default()).unwrap();
+    let b = archive(&t, "b.zip", &["plugins/Bravo64.dlo", "plugins/presets/two.ini", "plugins/presets/both.ini", "mods/bikes/B.pkz"]);
+    assert_eq!(put_both(&t, &b, Answers::default()).unwrap().conflicts, ["game:Alpha"]);
+    let out = put_both(&t, &b, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(out.installed, ["bikes/B.pkz", "game:Bravo"]);
+    game::remove(&game, "Alpha").unwrap();
+    let mut want = vec!["core.ini", "gpbikes.exe", "plugins/Bravo64.dlo", "plugins/presets/both.ini", "plugins/presets/two.ini", "plugins/proxy64.dlo", "ui.pkz"];
+    want.sort();
+    let mut got = game_files(&t);
+    got.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn proton_is_told_about_libraries() {
+    let files = ["opengl32.dll", "reshade-shaders/x.dll", "ReShade.ini", "dxgi.dll"];
+    assert_eq!(game::launch_options(files.into_iter()).unwrap(), "WINEDLLOVERRIDES=\"opengl32=n,b;dxgi=n,b\" %command%");
+    assert_eq!(game::launch_options(["plugins/a64.dlo"].into_iter()), None);
+}
+
+#[test]
+fn downloads_that_are_mods() {
+    let t = tree(&["d/loose.pnt", "d/notes.txt"]);
+    let d = t.0.join("d");
+    let _ = (archive(&t, "d/plugin.zip", &PROJECT), archive(&t, "d/pack.zip", &["helmets/a.rar"]), archive(&t, "d/site.zip", &["js/app.js.map", "a.wav"]));
+    for _ in 0..2 {
+        let mut names: Vec<_> = candidates(&[d.clone(), d.clone()]).into_iter().map(|c| c.name).collect();
+        names.sort();
+        assert_eq!(names, ["loose.pnt", "pack.zip", "plugin.zip"]);
+    }
 }
 
 #[test]

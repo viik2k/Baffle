@@ -8,7 +8,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 
 /// By lowercase path, because Windows and the games don't tell "Paints" from "paints".
 pub type Units = BTreeMap<String, Unit>;
@@ -139,7 +138,7 @@ fn walk(base: &Path, dir: &Path, cat: &'static str, depth: usize, unit: Option<&
 }
 
 /// Size and time of the last change, in nanoseconds since 1970.
-fn stamp(path: &Path) -> std::io::Result<(u64, u64)> {
+pub fn stamp(path: &Path) -> std::io::Result<(u64, u64)> {
     let m = path.metadata()?;
     let at = m.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default();
     Ok((m.len(), at.as_nanos() as u64))
