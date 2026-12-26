@@ -113,7 +113,7 @@ fn mods_dir(app: &AppHandle, g: &Game) -> Option<PathBuf> {
 
     // `folder=` under [mods] moves the mods folder, in the user's global.ini or the game's own .ini.
     let inis = [Some(home.join("global.ini")), install_dir(app, g).map(|d| d.join(format!("{}.ini", g.exe)))];
-    let moved = inis.into_iter().flatten().find_map(|f| ini_get(&String::from_utf8_lossy(&fs::read(f).ok()?), "mods", "folder"));
+    let moved = inis.into_iter().flatten().find_map(|f| ini_get(&mods::text(&fs::read(f).ok()?), "mods", "folder"));
     Some(match moved {
         Some(p) => native_path(&p, drive_c.as_deref()),
         None => home.join("mods"),
@@ -183,6 +183,22 @@ fn set_enabled(app: AppHandle, game: &str, rel: &str, enable: bool) -> R<()> {
         return mods::game::set_enabled(&need_game(&app, game)?, id, enable);
     }
     mods::set_enabled(&need_mods(&app, game)?, rel, enable)
+}
+
+/// Switches many mods at once. Returns what went wrong; the others are switched.
+#[tauri::command(async)]
+fn set_all(app: AppHandle, game: &str, rels: Vec<String>, enable: bool) -> R<Vec<String>> {
+    let _lock = busy();
+    let (own, rels): (Vec<_>, Vec<_>) = rels.iter().map(String::as_str).partition(|r| r.starts_with(mods::game::PREFIX));
+    let mut errors = vec![];
+    if !rels.is_empty() {
+        errors = mods::set_all(&need_mods(&app, game)?, rels.into_iter(), enable);
+    }
+    if !own.is_empty() {
+        let stock = need_game(&app, game)?;
+        errors.extend(own.iter().filter_map(|r| mods::game::set_enabled(&stock, &r[mods::game::PREFIX.len()..], enable).err()));
+    }
+    Ok(errors)
 }
 
 #[tauri::command(async)]
@@ -412,7 +428,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            status, set_enabled, remove, install, forget_unpacked, downloads, pick_files, pick_folder, open, find_update, install_update,
+            status, set_enabled, set_all, remove, install, forget_unpacked, downloads, pick_files, pick_folder, open, find_update, install_update,
             devices::devices, devices::set_hosting, devices::set_by_hand, devices::forget, devices::find_hosts, devices::pair,
             devices::pair_answer, devices::sync, devices::stop_sync, devices::add_to_steam
         ])

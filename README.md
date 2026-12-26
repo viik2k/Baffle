@@ -8,6 +8,7 @@ Mod manager for GP Bikes and MX Bikes, on Linux (Steam/Proton), Steam Deck and W
 
 - **Install** any mod: drop it on the window, or press Add mods. Bikes, tracks, paints, gear, plugins, ReShade, menus and sounds, zipped or not, and packs of several archives in one. Baffle works out what it is, and asks when it can't tell.
 - **Switch mods off** without deleting them. Their files move to `mods.disabled`, next to `mods`, which the game doesn't read. Plugins and other mods in the game's own folder can be switched off too, and the game's own files they replaced come back.
+- **Switch many at once.** Filter or search, then press ⋯ and switch off everything in the list. Undo puts each mod back how it was.
 - **Undo is the trash.** Replaced and removed mods go there.
 - **Syncs with your other device.** Install a mod on the PC and it's on the Steam Deck too, straight over your own network.
 - **Updates itself.** When there's a new release, a button shows up in the title bar.
@@ -60,6 +61,7 @@ If the host isn't found: both have to be on the same network, and the host's fir
 ## Which mods folder
 
 The one you chose in the menu, else `folder=` under `[mods]` in the game's .ini, else `Documents/PiBoSo/<game>/mods`.
+It can be a link to another drive.
 On Linux that is looked for inside the game's Proton prefix first, then in your own Documents.
 
 Plugins (`.dlo`), ReShade and changed menus go in the folder the game is installed in. Baffle finds that through Steam, or you choose it in the menu. What it put there is written down in `.baffle` in that folder. Under Proton a mod with its own `.dll` also needs a launch option in Steam, which Baffle shows you.

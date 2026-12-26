@@ -201,7 +201,7 @@ dialog .state { display: flex; align-items: center; justify-content: space-betwe
 .field { display: flex; gap: 8px; align-items: center; height: 40px; padding: 0 12px; border-radius: 11px; background: var(--ground); color: var(--dim) }
 .field:focus-within { outline: 2px solid var(--lift); color: var(--ink) }
 
-#menu { position: fixed; inset: auto; margin: 0; padding: 6px; border-radius: 16px; min-width: 240px; opacity: 0; scale: .94; transform-origin: 100% 0; transition: opacity .15s, scale .4s var(--spring), display .2s allow-discrete, overlay .2s allow-discrete }
+#menu { position: fixed; inset: auto; margin: 0; padding: 6px; border-radius: 16px; min-width: 240px; align-content: start; opacity: 0; scale: .94; transform-origin: 100% 0; transition: opacity .15s, scale .4s var(--spring), display .2s allow-discrete, overlay .2s allow-discrete }
 #menu:popover-open { opacity: 1; scale: 1; display: grid }
 @starting-style { #menu:popover-open { opacity: 0; scale: .94 } }
 #menu button { justify-content: flex-start; background: none; height: 38px; padding: 0 12px }
@@ -249,6 +249,7 @@ form.field button { height: 34px }
 .notice.busy :is(b, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .notice.bad small { user-select: text; -webkit-user-select: text }
 .notice button { width: 32px; height: 32px; border-radius: 10px; background: none; color: var(--dim) }
+.notice button:not(.icon) { width: auto; padding: 0 12px; color: var(--ink) }
 .notice button:hover { background: var(--ground); color: var(--ink); filter: none }
 .notice.busy:not(.stoppable) button { display: none }
 .badge { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 11px 11px 19px 19px; background: var(--ground); transition: background-color .25s }

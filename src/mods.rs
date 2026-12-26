@@ -141,13 +141,15 @@ fn is_doc(p: &Path) -> bool {
 fn item(base: &Path, path: &Path, category: &'static str, enabled: bool) -> Item {
     let rel = path.strip_prefix(base).unwrap_or(path);
     let parts: Vec<_> = rel.iter().map(|c| c.to_string_lossy().into_owned()).collect();
+    let files = files_under(path);
     Item {
         category,
         name: if path.is_dir() { parts.last().cloned().unwrap_or_default() } else { stem(path) },
         target: (category == "paints" && parts.len() >= 3).then(|| parts[parts.len() - 3].clone()),
         enabled,
-        size: files_under(path).iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum(),
-        added: since(path),
+        size: files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum(),
+        // Not the folder's own: switching a mod off and on makes a new folder.
+        added: files.iter().map(|f| since(f)).min().unwrap_or_else(|| since(path)),
         path: None,
         launch: None,
         meta: if category == "paints" { Meta::default() } else { Source::open(path).map(|mut s| s.meta()).unwrap_or_default() },
@@ -206,7 +208,7 @@ impl Source {
         inis.sort_by_key(|n| (n.matches('/').count(), n.len()));
         for ini in inis.iter().take(8) {
             let Some(bytes) = self.read(ini) else { continue };
-            let text = String::from_utf8_lossy(&bytes);
+            let text = text(&bytes);
             let Some(title) = ini_get(&text, "info", "name") else { continue };
             let folder = ini.rfind('/').map_or("", |i| &ini[..=i]);
             return Meta {
@@ -229,6 +231,13 @@ pub fn thumbnail(mods: &Path, rel: &str, enabled: bool) -> Option<Vec<u8>> {
     let mut out = std::io::Cursor::new(vec![]);
     img.thumbnail(720, 720).to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
     Some(out.into_inner())
+}
+
+/// The text of an .ini. Older Windows programs save accents as one byte, which isn't UTF-8.
+// ponytail: Latin-1, so curly quotes and Cyrillic come out wrong. A code page table if someone needs them.
+pub fn text(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| bytes.iter().map(|b| *b as char).collect())
 }
 
 pub fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
@@ -256,17 +265,36 @@ fn commit(moves: &[(PathBuf, PathBuf)]) -> R<()> {
             Err(format!("{} already exists", to.display()))
         } else {
             fs::create_dir_all(to.parent().unwrap_or(to))
-                .and_then(|_| fs::rename(from, to))
+                .and_then(|_| shift(from, to))
                 .map_err(|e| format!("Couldn't move {}: {e}", from.display()))
         };
         if let Err(e) = step {
             for (from, to) in moves[..i].iter().rev() {
-                let _ = fs::rename(to, from);
+                let _ = shift(to, from);
             }
             return Err(e);
         }
     }
     Ok(())
+}
+
+/// A rename, or a copy when `to` is on another drive: a mods folder can be a link to one.
+fn shift(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices && from.symlink_metadata()?.is_file() => {}
+        done => return done,
+    }
+    let (mut old, mut new) = (File::open(from)?, File::create_new(to)?);
+    let mut copy = || {
+        let about = old.metadata()?;
+        std::io::copy(&mut old, &mut new)?;
+        // Syncing and the game's folder know a file by its time.
+        new.set_modified(about.modified()?)?;
+        new.sync_all()?;
+        fs::set_permissions(to, about.permissions())?;
+        fs::remove_file(from)
+    };
+    copy().inspect_err(|_| { let _ = fs::remove_file(to); })
 }
 
 pub fn set_enabled(mods: &Path, rel: &str, enable: bool) -> R<()> {
@@ -285,6 +313,13 @@ pub fn set_enabled(mods: &Path, rel: &str, enable: bool) -> R<()> {
         remove_empty(&from_root);
     }
     Ok(())
+}
+
+/// Switches many mods, and goes on when one can't. Returns what went wrong.
+pub fn set_all<'a>(mods: &Path, rels: impl Iterator<Item = &'a str>, enable: bool) -> Vec<String> {
+    // A bike takes the paints in its folder along, so they may be there already.
+    let there = |rel| locate(mods, rel, !enable).is_err() && locate(mods, rel, enable).is_ok();
+    rels.filter(|rel| !there(rel)).filter_map(|rel| set_enabled(mods, rel, enable).err()).collect()
 }
 
 pub fn remove(mods: &Path, rel: &str, enabled: bool) -> R<()> {
@@ -433,7 +468,9 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
     for enabled in [true, false] {
         let base = self::root(mods, enabled);
         for t in &plan.tracks {
-            let there = files_under(&resolve(&base, t));
+            let dir = resolve(&base, t);
+            // "tracks/supercross" can also be a folder with other tracks in it. Those stay.
+            let there = if is_mod_dir(&dir, "tracks") { files_under(&dir) } else { vec![] };
             if !there.is_empty() {
                 conflicts.insert(slashes(t));
                 old.extend(there.into_iter().map(|f| (key(&f), f)));

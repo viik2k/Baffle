@@ -347,7 +347,8 @@ pub fn remove(stock: &Path, id: &str) -> R<()> {
     let others: Vec<_> = all(stock).into_iter().filter(|o| o.id() != m.id()).collect();
     for f in m.receipt.dirs.iter().flat_map(|d| files_under(&resolve(stock, Path::new(d)))) {
         let rel = slashes(f.strip_prefix(stock).unwrap_or(&f));
-        if !others.iter().any(|o| o.enabled && o.has(&rel)) && !c.moves.iter().any(|(from, _)| *from == f) { c.toss(f, &rel) }
+        let theirs = |o: &Mod| o.enabled && (o.has(&rel) || o.receipt.dirs.iter().any(|d| !m.receipt.dirs.contains(d) && Path::new(&rel).starts_with(d)));
+        if !others.iter().any(theirs) && !c.moves.iter().any(|(from, _)| *from == f) { c.toss(f, &rel) }
     }
     c.done(stock, vec![], vec![])?;
     remove_empty(&off(stock, &m.receipt.name));

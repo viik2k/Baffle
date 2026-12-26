@@ -374,3 +374,98 @@ fn ini() {
     assert_eq!(ini_get(text, "info", "name").as_deref(), Some("Assen"));
     assert_eq!(ini_get(text, "ui", "name"), None);
 }
+
+/// A folder on another filesystem, or None where there isn't one to test with.
+#[cfg(target_os = "linux")]
+fn other_drive() -> Option<TempDir> {
+    use std::os::unix::fs::MetadataExt;
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dir = TempDir(PathBuf::from(format!("/dev/shm/baffle-test-{}-{n}", std::process::id())));
+    fs::create_dir_all(&dir.0).ok()?;
+    (dir.0.metadata().ok()?.dev() != std::env::temp_dir().metadata().ok()?.dev()).then_some(dir)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mods_folder_linked_to_another_drive() {
+    let Some(far) = other_drive() else { return };
+    let t = tree(&[]);
+    let mods = t.0.join("mods");
+    fs::remove_dir(&mods).unwrap();
+    std::os::unix::fs::symlink(&far.0, &mods).unwrap();
+    let zip = archive(&t, "v1.zip", &["Foo/Foo.map", "Foo/Foo.ini"]);
+    put(&t, &zip, Answers::default()).unwrap();
+    let on = far.0.join("tracks/Foo/Foo.map");
+    let mut locked = on.metadata().unwrap().permissions();
+    locked.set_readonly(true);
+    fs::set_permissions(&on, locked).unwrap();
+    let time = on.metadata().unwrap().modified().unwrap();
+    set_enabled(&mods, "tracks/Foo", false).unwrap();
+    assert!(!on.exists() && t.0.join("mods.disabled/tracks/Foo/Foo.map").is_file());
+    set_enabled(&mods, "tracks/Foo", true).unwrap();
+    assert_eq!(on.metadata().unwrap().modified().unwrap(), time, "or every sync reads it again");
+    put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(files_under(&far.0).len(), 2);
+
+    // One that can't go puts back the ones that went, across drives too.
+    add(&t.0, &["mods.disabled/tracks/Foo/Foo.map"], "");
+    let before = files_under(&far.0);
+    assert!(set_enabled(&mods, "tracks/Foo", false).is_err());
+    assert_eq!(files_under(&far.0), before);
+    assert_eq!(files_under(&t.0.join("mods.disabled")).len(), 1);
+}
+
+#[test]
+fn switching_doesnt_make_a_mod_new() {
+    let t = tree(&["mods/tracks/T/a.map", "mods/tracks/T/b.ini"]);
+    let mods = t.0.join("mods");
+    let added = list(&mods)[0].added;
+    std::thread::sleep(Duration::from_millis(1100));
+    set_enabled(&mods, "tracks/T", false).unwrap();
+    set_enabled(&mods, "tracks/T", true).unwrap();
+    assert_eq!(list(&mods)[0].added, added);
+}
+
+#[test]
+fn a_track_named_like_a_group_leaves_the_group_alone() {
+    let t = tree(&["mods/tracks/supercross/A/a.map", "mods/tracks/supercross/b.pkz"]);
+    let zip = archive(&t, "x.zip", &["Supercross/supercross.map", "Supercross/supercross.ini"]);
+    let out = put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert!(out.conflicts.is_empty());
+    for f in ["mods/tracks/supercross/A/a.map", "mods/tracks/supercross/b.pkz"] { assert!(t.0.join(f).exists(), "{f}") }
+}
+
+#[test]
+fn removing_a_plugin_keeps_what_another_wrote() {
+    let t = tree(&["game/mxbikes.exe"]); // no plugins folder yet, so the first mod brings it
+    let game = t.0.join("game");
+    put_both(&t, &archive(&t, "a.zip", &["plugins/Alpha64.dlo"]), Answers::default()).unwrap();
+    put_both(&t, &archive(&t, "b.zip", &["plugins/Bravo64.dlo", "plugins/Bravo/b.fnt"]), Answers::default()).unwrap();
+    add(&game, &["plugins/Bravo/settings.ini"], "");
+    game::remove(&game, "Alpha").unwrap();
+    assert_eq!(game_files(&t), ["mxbikes.exe", "plugins/Bravo/b.fnt", "plugins/Bravo/settings.ini", "plugins/Bravo64.dlo"]);
+}
+
+#[test]
+fn text_from_old_windows_programs() {
+    let t = tree(&["mods/tracks/T/T.map", "mods/tracks/U/U.map"]);
+    fs::write(t.0.join("mods/tracks/T/T.ini"), b"[info]\r\nname=Aut\xf3dromo\r\n").unwrap();
+    fs::write(t.0.join("mods/tracks/U/U.ini"), "\u{feff}[info]\nname=Le Mans \u{e9}").unwrap();
+    let names: Vec<_> = list(&t.0.join("mods")).into_iter().filter_map(|i| i.meta.title).collect();
+    assert_eq!(names, ["Aut\u{f3}dromo", "Le Mans \u{e9}"]);
+}
+
+#[test]
+fn switching_many_at_once() {
+    let t = tree(&[
+        "mods/bikes/A/x.hrc", "mods/bikes/A/paints/p.pnt", "mods/tracks/T/a.map", "mods/tracks/U.pkz",
+        "mods.disabled/tracks/U.pkz", // on and off at once, so this one can't
+    ]);
+    let mods = t.0.join("mods");
+    let errors = set_all(&mods, ["bikes/A", "bikes/A/paints/p.pnt", "tracks/U.pkz", "tracks/T"].into_iter(), false);
+    assert!(errors.len() == 1 && errors[0].contains("U.pkz"), "{errors:?}");
+    assert_eq!(all(&t), ["mods/tracks/U.pkz", "mods.disabled/bikes/A/paints/p.pnt", "mods.disabled/bikes/A/x.hrc", "mods.disabled/tracks/T/a.map", "mods.disabled/tracks/U.pkz"]);
+    assert!(set_all(&mods, ["bikes/A", "bikes/A/paints/p.pnt", "tracks/T"].into_iter(), true).is_empty());
+    assert!(!t.0.join("mods.disabled/bikes").exists());
+    assert_eq!(set_all(&mods, ["bikes/Gone.pkz", "../x"].into_iter(), true).len(), 2);
+}

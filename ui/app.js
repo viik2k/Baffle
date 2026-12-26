@@ -118,9 +118,8 @@ function card(m) {
 function render({ entrance = false } = {}) {
   const g = current()
   if (!g) return
-  const words = view.find.toLowerCase().split(/\s+/).filter(Boolean)
-  const hit = m => words.every(w => `${m.label} ${m.rel} ${m.author ?? ''} ${m.location ?? ''}`.toLowerCase().includes(w))
-  const shown = g.mods.filter(m => hit(m) && (view.cat === 'all' || m.category === view.cat)).sort(SORTS[view.sort][1])
+  if (!g.mods.some(m => m.category === view.cat)) view.cat = 'all' // the last one of its kind is gone
+  const shown = listed(g).sort(SORTS[view.sort][1])
 
   const before = new Map([...document.querySelectorAll('.mod')].map(n => [n, n.getBoundingClientRect()]))
   const sections = Object.entries(CATS).map(([cat, title]) => {
@@ -253,6 +252,49 @@ async function toggle(m, on) {
     oops(e)
   }
   m.card.box.disabled = false
+  // The paints in a bike's folder went along.
+  if (current().mods.some(p => p.rel.startsWith(m.rel + '/'))) await load().catch(oops)
+}
+
+/** What the filter and the search leave in the list. */
+function listed(g) {
+  const words = view.find.toLowerCase().split(/\s+/).filter(Boolean)
+  const hit = m => words.every(w => `${m.label} ${m.rel} ${m.author ?? ''} ${m.location ?? ''}`.toLowerCase().includes(w))
+  return g.mods.filter(m => hit(m) && (view.cat === 'all' || m.category === view.cat))
+}
+
+/** Switches everything in the list on or off, with a way back to how it was. */
+async function toggleAll(on) {
+  const game = view.game, before = new Map(current().mods.map(m => [m.rel, m.enabled]))
+  const set = async (mods, enable) => {
+    loads++ // a listing from before this change would flip them back
+    const errors = mods.length ? await invoke('set_all', { game, rels: mods.map(m => m.rel), enable }) : []
+    await load({})
+    return errors
+  }
+  const mods = listed(current()).filter(m => m.enabled !== on && !m.twin), job = notice()
+  const word = on ? 'on' : 'off'
+  const finish = (errors, done) => {
+    if (errors.length) notice().set({ kind: 'bad', title: `${plural(errors.length, 'mod')} couldn't be switched`, text: errors.join('\n') })
+    job.set({ kind: 'good', slow: true, ...done })
+  }
+  job.set({ kind: 'busy', icon: 'misc', title: `Switching ${plural(mods.length, 'mod')} ${word}` })
+  const undo = async () => {
+    job.set({ kind: 'busy', icon: 'misc', title: 'Switching them back' })
+    try {
+      const errors = []
+      // On first: a bike brings all of its paints along, also the ones that were off.
+      for (const enable of [true, false]) {
+        const wrong = games.find(g => g.id === game).mods.filter(m => !m.twin && before.get(m.rel) === enable && m.enabled !== enable)
+        errors.push(...await set(wrong, enable))
+      }
+      finish(errors, { title: 'Everything is back how it was' })
+    } catch (e) { job.close(); oops(e) }
+  }
+  try {
+    const errors = await set(mods, on)
+    finish(errors, { title: `Switched ${plural(mods.length - errors.length, 'mod')} ${word}`, undo })
+  } catch (e) { job.close(); oops(e) }
 }
 
 /** The mods folder, or with `own` the one the game is installed in. */
@@ -297,7 +339,7 @@ async function installAll(files) {
         const node = m.card?.node
         if (node) { node.classList.remove('new'); void node.offsetWidth; node.classList.add('new') }
       }
-    } catch (e) { errors.push(e) }
+    } catch (e) { errors.push(files.length > 1 ? `${name()}: ${e}` : e) }
   }
   run = null
 
@@ -341,11 +383,12 @@ const BADGES = { good: 'check', bad: 'alert' }
  * A message at the bottom of the window. `set` changes it in place, so a job keeps the same one from
  * start to finish. Kinds: `busy` stays, `good` leaves by itself, `bad` waits until it's dismissed.
  * `share` is the short figure on the right, `done` how full the bar is (0 to 1) when that's known.
- * `stop` gives a busy one a button that calls it.
+ * `stop` gives a busy one a button that calls it, `undo` a good one.
  */
 function notice() {
   const box = $('#notices'), badge = el('span.badge'), title = el('b'), text = el('small'), share = el('span.share', { ariaHidden: 'true' })
-  const node = el('div.notice', {}, badge, el('div', {}, title, text), share, el('button.icon', { ariaLabel: 'Dismiss', onclick: () => now.stop ? now.stop() : close() }, icon('x')), el('i.bar'))
+  const undo = el('button', { hidden: true, onclick: () => now.undo() }, 'Undo')
+  const node = el('div.notice', {}, badge, el('div', {}, title, text), share, undo, el('button.icon', { ariaLabel: 'Dismiss', onclick: () => now.stop ? now.stop() : close() }, icon('x')), el('i.bar'))
   let now = {}, timer
   const wait = () => { clearTimeout(timer); if (now.kind === 'good') timer = setTimeout(close, now.slow ? 14000 : 4500) }
   node.onpointerenter = () => clearTimeout(timer)
@@ -359,7 +402,8 @@ function notice() {
       }
       node.style.setProperty('--done', next.done ?? 1)
       node.classList.toggle('known', next.done != null)
-      node.classList.toggle('stoppable', !!next.stop)
+      node.classList.toggle('stoppable', !!(next.stop || next.undo))
+      undo.hidden = !next.undo
       if (next.kind === now.kind) return
       node.classList.remove(now.kind)
       node.classList.add(next.kind)
@@ -370,7 +414,7 @@ function notice() {
     if (next.kind !== now.kind) {
       // New work clears what's finished. Errors stay, but only the last three.
       const old = next.kind === 'busy' ? box.querySelectorAll('.good') : [...box.querySelectorAll('.bad:not([inert])')].slice(0, -3)
-      for (const n of old) $('button', n).click()
+      for (const n of old) $('button.icon', n).click()
     }
     now = next
     wait()
@@ -589,7 +633,13 @@ async function addSheet() {
 function menu() {
   const g = current()
   const item = (text, run) => el('button', { onclick() { $('#menu').hidePopover(); run() } }, text)
+  const mods = listed(g).filter(m => !m.twin), what = view.cat === 'all' ? 'mods' : CATS[view.cat].toLowerCase()
+  const all = on => {
+    const n = mods.filter(m => m.enabled !== on).length
+    return n > 1 && item(`Switch ${on ? 'on' : 'off'} ${n} ${what}${view.find ? ' found' : ''}`, () => toggleAll(on))
+  }
   $('#menu').replaceChildren(...[
+    all(false), all(true),
     g.folder && item('Open mods folder', () => open('folder')),
     item('Change mods folder', () => pickFolder(false)),
     g.picked && item('Find mods folder for me', () => pickFolder(true)),
