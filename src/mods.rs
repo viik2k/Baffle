@@ -655,9 +655,6 @@ fn unit(rel: &Path) -> String {
     parts[..depth.min(parts.len())].join("/")
 }
 
-/// Names the library that Baffle has put in LD_PRELOAD for itself, see main().
-pub const PRELOADED: &str = "BAFFLE_PRELOADED";
-
 /// A program of the system's own. An AppImage points LD_LIBRARY_PATH, PYTHONHOME and more into
 /// itself, which breaks other programs: Steam started that way passes it on to Proton.
 pub fn system_command(exe: &Path) -> Command {
@@ -676,13 +673,6 @@ pub fn system_command(exe: &Path) -> Command {
         cmd.current_dir("/"); // not inside the image, which goes away when we quit
     }
     cmd.env_remove("__NV_DISABLE_EXPLICIT_SYNC"); // ours, see main()
-    if let Ok(ours) = std::env::var(PRELOADED) {
-        cmd.env_remove(PRELOADED);
-        match outside(&std::env::var("LD_PRELOAD").unwrap_or_default(), &ours) {
-            Some(rest) => cmd.env("LD_PRELOAD", rest),
-            None => cmd.env_remove("LD_PRELOAD"),
-        };
-    }
     cmd
 }
 

@@ -370,27 +370,6 @@ fn fit(window: &WebviewWindow) {
     }
 }
 
-/// The AppImage carries the Wayland library of the old Ubuntu it's built on. The graphics driver of
-/// a newer system, like SteamOS, needs its own newer one, and without it the window stays away with
-/// "Could not create default EGL display". So Baffle starts itself again with the system's.
-#[cfg(target_os = "linux")]
-fn use_system_wayland() {
-    use std::os::unix::process::CommandExt;
-    const LIB: &str = "libwayland-client.so.0";
-    let Some(appdir) = std::env::var_os("APPDIR").filter(|_| std::env::var_os(mods::PRELOADED).is_none()) else { return };
-    if !["usr/lib", "usr/lib/x86_64-linux-gnu"].iter().any(|d| Path::new(&appdir).join(d).join(LIB).exists()) {
-        return;
-    }
-    // Debian and Ubuntu, Fedora, Arch. On Fedora and openSUSE /usr/lib is the 32-bit one, so it's last.
-    let dirs = ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"];
-    let Some(lib) = dirs.iter().map(|d| format!("{d}/{LIB}")).find(|p| Path::new(p).exists()) else { return };
-    let Ok(exe) = std::env::current_exe() else { return };
-    // Steam's overlay is in there too when Steam starts Baffle.
-    let all = std::env::var("LD_PRELOAD").ok().filter(|l| !l.is_empty()).map_or(lib.clone(), |l| format!("{lib}:{l}"));
-    let e = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("LD_PRELOAD", all).env(mods::PRELOADED, &lib).exec();
-    eprintln!("Couldn't start again with {lib}: {e}"); // exec only comes back when it fails
-}
-
 fn main() {
     // WebKit on NVIDIA under Wayland dies at startup with "Error 71 (Protocol error)" unless the
     // driver's explicit sync is off. Other drivers ignore this, and it keeps GPU rendering.
@@ -399,8 +378,6 @@ fn main() {
         // SAFETY: nothing else is running yet.
         unsafe { std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1") };
     }
-    #[cfg(target_os = "linux")]
-    use_system_wayland();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())

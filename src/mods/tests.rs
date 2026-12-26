@@ -366,8 +366,6 @@ fn system_programs_dont_see_the_appimage() {
     let dir = "/tmp/.mount_x";
     assert_eq!(outside("/tmp/.mount_x/usr/bin/:/usr/bin::/bin", dir).as_deref(), Some("/usr/bin:/bin"));
     assert_eq!(outside("/tmp/.mount_x/usr/", dir), None);
-    let wayland = "/usr/lib/libwayland-client.so.0";
-    assert_eq!(outside("/usr/lib/libwayland-client.so.0:/steam/overlay.so", wayland).as_deref(), Some("/steam/overlay.so"));
 }
 
 #[test]

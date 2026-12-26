@@ -25,8 +25,7 @@ jobs:
       - run: rustup update stable && rustup default stable
       - run: cargo test --locked
 
-  # SteamOS is Arch underneath, with a much newer graphics driver than the Ubuntu this is built on.
-  # That broke the AppImage without any test noticing.
+  # SteamOS is Arch underneath, with much newer libraries than the Ubuntu this is built on.
   steam-deck:
     runs-on: ubuntu-22.04
     steps:
@@ -44,12 +43,14 @@ jobs:
       - name: The window opens on Arch
         run: |
           cp target/release/bundle/appimage/*.AppImage baffle.AppImage
-          docker run --rm -v "$PWD:/w:ro" archlinux:latest bash -c '
+          docker run --rm --shm-size=1g -v "$PWD:/w:ro" archlinux:latest bash -c '
             set -e
-            pacman -Syu --noconfirm --needed xorg-server-xvfb xorg-xwininfo mesa libglvnd fontconfig ttf-dejavu libarchive >/dev/null
+            # What the AppImage leaves to the system. Every desktop has these, the bare image does not.
+            pacman -Syu --noconfirm --needed xorg-server-xvfb xorg-xwininfo mesa libglvnd fontconfig ttf-dejavu libarchive \
+              fribidi harfbuzz freetype2 libx11 libxcb libdrm expat gmp e2fsprogs libgpg-error zlib wayland dbus >/dev/null
             Xvfb :9 -screen 0 1280x800x24 & export DISPLAY=:9; sleep 3
-            APPIMAGE_EXTRACT_AND_RUN=1 dbus-run-session /w/baffle.AppImage >/tmp/log 2>&1 & pid=$!
-            sleep 30; cat /tmp/log
-            kill -0 $pid
-            xwininfo -root -tree | grep Baffle
-            ! grep -i "EGL" /tmp/log'
+            APPIMAGE_EXTRACT_AND_RUN=1 dbus-run-session /w/baffle.AppImage >/tmp/log 2>&1 &
+            sleep 25; cat /tmp/log
+            pgrep -x baffle
+            pgrep WebKitWeb
+            xwininfo -root -tree | grep Baffle'
