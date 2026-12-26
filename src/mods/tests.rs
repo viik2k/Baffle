@@ -30,7 +30,9 @@ fn all(t: &TempDir) -> Vec<String> {
     files_under(&t.0).iter().map(|f| slashes(f.strip_prefix(&t.0).unwrap()))
         .filter(|f| f.starts_with("mods")).collect()
 }
+/// Locked like in the app: all installs share what's kept unpacked for a question.
 fn put(t: &TempDir, src: &Path, a: Answers) -> R<Outcome> {
+    let _lock = busy();
     install(&t.0.join("mods"), None, src, &a)
 }
 fn rels(t: &TempDir) -> Vec<(String, &'static str, bool)> {
@@ -166,6 +168,7 @@ fn asks_about_what_it_doesnt_know() {
     add(&t.0, &["notes.txt", "x/sponsors.pak"], "");
     assert!(put(&t, &t.0.join("notes.txt"), Answers::default()).unwrap_err().contains("only things to read"));
     assert!(put(&t, &t.0.join("x"), Answers::default()).unwrap_err().contains("different game"));
+    let _lock = busy();
     forget_unpacked();
 }
 
@@ -229,6 +232,7 @@ fn with_game() -> (TempDir, PathBuf) {
     (t, game)
 }
 fn put_both(t: &TempDir, src: &Path, a: Answers) -> R<Outcome> {
+    let _lock = busy();
     install(&t.0.join("mods"), Some(&t.0.join("game")), src, &a)
 }
 fn game_files(t: &TempDir) -> Vec<String> {
@@ -245,7 +249,7 @@ const PROJECT: [&str; 6] = [
 fn a_plugin_installs_switches_off_and_goes_without_a_trace() {
     let (t, game) = with_game();
     let zip = archive(&t, "1794501261-projectgpb2-v2.zip", &PROJECT);
-    assert_eq!(install(&t.0.join("mods"), None, &zip, &Answers::default()).unwrap().ask.unwrap().kind, "game");
+    assert_eq!(put(&t, &zip, Answers::default()).unwrap().ask.unwrap().kind, "game");
     let out = put_both(&t, &zip, Answers::default()).unwrap();
     assert_eq!(out.installed, ["game:ProjectGPB2"]);
     assert!(out.note.is_none(), "{out:?}");

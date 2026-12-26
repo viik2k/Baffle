@@ -127,7 +127,7 @@ fn native_path(p: &str, drive_c: Option<&Path>) -> PathBuf {
     let rest = rest.trim_start_matches('/');
     // Wine keeps its drives as links next to drive_c.
     let link = c.with_file_name("dosdevices").join(format!("{}:", drive.to_ascii_lowercase()));
-    if link.symlink_metadata().is_ok() {
+    if cfg!(unix) && link.symlink_metadata().is_ok() {
         return link.canonicalize().unwrap_or(link).join(rest);
     }
     if drive.eq_ignore_ascii_case("z") { Path::new("/").join(rest) } else { c.join(rest) }
