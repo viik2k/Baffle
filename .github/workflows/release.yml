@@ -42,4 +42,14 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: Baffle ${{ github.ref_name }}
           releaseDraft: true
+          releaseBody: |
+            **Steam Deck:** in Desktop Mode, download `Baffle-Steam-Deck-Installer.desktop` and double-click it.
+            **Windows:** download the `-setup.exe` and run it.
+            **Other Linux:** download the `.AppImage`, make it executable and start it.
           updaterJsonPreferNsis: true
+
+      - name: Steam Deck installer
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" steam-deck/Baffle-Steam-Deck-Installer.desktop steam-deck/install-steam-deck.sh --clobber

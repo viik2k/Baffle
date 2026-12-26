@@ -66,12 +66,21 @@ fn libraries(app: &AppHandle) -> Vec<PathBuf> {
     all
 }
 
-/// Where Steam installed the game, if it did.
+/// What the game's own folder is called among the picked folders.
+fn own_folder(g: &Game) -> String {
+    format!("{}:game", g.id)
+}
+
+/// Where the game is installed: the folder the user picked, or Steam's.
 fn install_dir(app: &AppHandle, g: &Game) -> Option<PathBuf> {
+    let is_game = |dir: &Path| dir.join(format!("{}.exe", g.exe)).is_file();
+    if let Some(p) = picked_folders(app).remove(&own_folder(g)).filter(|p| is_game(p)) {
+        return Some(p);
+    }
     libraries(app).into_iter().find_map(|lib| {
         let text = fs::read_to_string(lib.join(format!("steamapps/appmanifest_{}.acf", g.appid))).ok()?;
         let dir = lib.join("steamapps/common").join(vdf(&text, "installdir").next()?);
-        dir.join(format!("{}.exe", g.exe)).is_file().then_some(dir)
+        is_game(&dir).then_some(dir)
     })
 }
 
@@ -119,6 +128,11 @@ fn native_path(p: &str, drive_c: Option<&Path>) -> PathBuf {
     if drive.eq_ignore_ascii_case("z") { Path::new("/").join(rest) } else { c.join(rest) }
 }
 
+fn need_game(app: &AppHandle, id: &str) -> R<PathBuf> {
+    let g = game(id)?;
+    install_dir(app, g).ok_or_else(|| format!("Baffle can't find where {} is installed", g.name))
+}
+
 fn need_mods(app: &AppHandle, id: &str) -> R<PathBuf> {
     let g = game(id)?;
     mods_dir(app, g).ok_or_else(|| format!("{} has no mods folder yet. Start the game once so it can make one.", g.name))
@@ -146,11 +160,14 @@ fn status(app: AppHandle) -> Vec<Status> {
         .iter()
         .map(|g| {
             let folder = mods_dir(&app, g);
+            let own = install_dir(&app, g);
+            let mut mods = folder.as_deref().map(mods::list).unwrap_or_default();
+            mods.extend(own.as_deref().map(mods::game::list).unwrap_or_default());
             Status {
                 id: g.id,
                 name: g.name,
-                installed: install_dir(&app, g).is_some(),
-                mods: folder.as_deref().map(mods::list).unwrap_or_default(),
+                installed: own.is_some(),
+                mods,
                 folder,
                 picked: picked.contains_key(g.id),
                 site: g.site,
@@ -162,12 +179,18 @@ fn status(app: AppHandle) -> Vec<Status> {
 #[tauri::command(async)]
 fn set_enabled(app: AppHandle, game: &str, rel: &str, enable: bool) -> R<()> {
     let _lock = busy();
+    if let Some(id) = rel.strip_prefix(mods::game::PREFIX) {
+        return mods::game::set_enabled(&need_game(&app, game)?, id, enable);
+    }
     mods::set_enabled(&need_mods(&app, game)?, rel, enable)
 }
 
 #[tauri::command(async)]
 fn remove(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<()> {
     let _lock = busy();
+    if let Some(id) = rel.strip_prefix(mods::game::PREFIX) {
+        return mods::game::remove(&need_game(&app, game)?, id);
+    }
     mods::remove(&need_mods(&app, game)?, rel, enabled)
 }
 
@@ -178,29 +201,56 @@ fn install(app: AppHandle, game: &str, path: PathBuf, answers: Answers) -> R<Out
     mods::install(&folder, install_dir(&app, self::game(game)?).as_deref(), &path, &answers)
 }
 
+/// A question about an install was cancelled.
+#[tauri::command(async)]
+fn forget_unpacked() {
+    let _lock = busy();
+    mods::forget_unpacked();
+}
+
+/// Mods waiting in Downloads and on the desktop, and on a Steam Deck also on its SD card.
 #[tauri::command(async)]
 fn downloads(app: AppHandle) -> Vec<Candidate> {
-    mods::candidates(&user_dir(&app, app.path().download_dir(), "Downloads"))
+    let mut folders = vec![user_dir(&app, app.path().download_dir(), "Downloads"), user_dir(&app, app.path().desktop_dir(), "Desktop")];
+    if devices::is_deck() {
+        folders.extend(cards(Path::new("/run/media")));
+    }
+    mods::candidates(&folders)
+}
+
+/// SteamOS puts a card at /run/media/<label>, or with the user's name in between.
+fn cards(media: &Path) -> Vec<PathBuf> {
+    let below = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect::<Vec<_>>();
+    let tops = below(media);
+    tops.iter().flat_map(|t| below(t)).chain(tops.iter().cloned()).flat_map(|d| [d.join("Downloads"), d]).filter(|d| d.is_dir()).collect()
 }
 
 #[tauri::command(async)]
 fn pick_files(window: Window) -> Vec<PathBuf> {
     let files = window.dialog().file().set_parent(&window)
-        .add_filter("Mods", &["zip", "rar", "7z", "pkz", "pnt"])
+        .add_filter("Mods", &["zip", "rar", "7z", "pkz", "pnt", "dlo", "dli"])
+        .add_filter("All files", &["*"])
         .blocking_pick_files();
     files.unwrap_or_default().into_iter().filter_map(|f| f.into_path().ok()).collect()
 }
 
-/// Lets the user choose the mods folder, or goes back to finding it. False if they cancelled.
+/// Lets the user choose the mods folder, or the one the game is installed in with `own`, or goes
+/// back to finding it. False if they cancelled.
 #[tauri::command(async)]
-fn pick_folder(window: Window, game: &str, reset: bool) -> R<bool> {
+fn pick_folder(window: Window, game: &str, reset: bool, own: bool) -> R<bool> {
     let app = window.app_handle();
+    let g = self::game(game)?;
+    let key = if own { own_folder(g) } else { g.id.into() };
     let mut picked = picked_folders(app);
     if reset {
-        picked.remove(game);
+        picked.remove(&key);
     } else {
         let Some(dir) = window.dialog().file().set_parent(&window).blocking_pick_folder() else { return Ok(false) };
-        picked.insert(self::game(game)?.id.into(), dir.into_path().map_err(|e| e.to_string())?);
+        let dir = dir.into_path().map_err(|e| e.to_string())?;
+        if own && !dir.join(format!("{}.exe", g.exe)).is_file() {
+            return Err(format!("{}.exe isn't in that folder. Choose the one {} is installed in.", g.exe, g.name));
+        }
+        picked.insert(key, dir);
     }
     let file = folders_file(app)?;
     fs::create_dir_all(file.parent().unwrap())
@@ -209,7 +259,7 @@ fn pick_folder(window: Window, game: &str, reset: bool) -> R<bool> {
     Ok(true)
 }
 
-/// `what` is "play", "store", "site", "folder", "keyboard" (Steam's, on the screen), or a mod to show in the file manager.
+/// `what` is "play", "store", "site", "folder", "game folder", "keyboard" (Steam's, on the screen), or a mod to show in the file manager.
 #[tauri::command(async)]
 fn open(app: AppHandle, game: &str, what: &str, enabled: bool) -> R<()> {
     let g = self::game(game)?;
@@ -222,6 +272,11 @@ fn open(app: AppHandle, game: &str, what: &str, enabled: bool) -> R<()> {
             let dir = need_mods(&app, game)?;
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             launch(&app, &dir.to_string_lossy())
+        }
+        "game folder" => launch(&app, &need_game(&app, game)?.to_string_lossy()),
+        rel if rel.starts_with(mods::game::PREFIX) => {
+            let path = mods::game::locate(&need_game(&app, game)?, &rel[mods::game::PREFIX.len()..])?;
+            app.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
         }
         rel => {
             let path = mods::locate(&need_mods(&app, game)?, rel, enabled)?;
@@ -315,6 +370,27 @@ fn fit(window: &WebviewWindow) {
     }
 }
 
+/// The AppImage carries the Wayland library of the old Ubuntu it's built on. The graphics driver of
+/// a newer system, like SteamOS, needs its own newer one, and without it the window stays away with
+/// "Could not create default EGL display". So Baffle starts itself again with the system's.
+#[cfg(target_os = "linux")]
+fn use_system_wayland() {
+    use std::os::unix::process::CommandExt;
+    const LIB: &str = "libwayland-client.so.0";
+    let Some(appdir) = std::env::var_os("APPDIR").filter(|_| std::env::var_os(mods::PRELOADED).is_none()) else { return };
+    if !["usr/lib", "usr/lib/x86_64-linux-gnu"].iter().any(|d| Path::new(&appdir).join(d).join(LIB).exists()) {
+        return;
+    }
+    // Debian and Ubuntu, Fedora, Arch. On Fedora and openSUSE /usr/lib is the 32-bit one, so it's last.
+    let dirs = ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"];
+    let Some(lib) = dirs.iter().map(|d| format!("{d}/{LIB}")).find(|p| Path::new(p).exists()) else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    // Steam's overlay is in there too when Steam starts Baffle.
+    let all = std::env::var("LD_PRELOAD").ok().filter(|l| !l.is_empty()).map_or(lib.clone(), |l| format!("{lib}:{l}"));
+    let e = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("LD_PRELOAD", all).env(mods::PRELOADED, &lib).exec();
+    eprintln!("Couldn't start again with {lib}: {e}"); // exec only comes back when it fails
+}
+
 fn main() {
     // WebKit on NVIDIA under Wayland dies at startup with "Error 71 (Protocol error)" unless the
     // driver's explicit sync is off. Other drivers ignore this, and it keeps GPU rendering.
@@ -323,6 +399,8 @@ fn main() {
         // SAFETY: nothing else is running yet.
         unsafe { std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1") };
     }
+    #[cfg(target_os = "linux")]
+    use_system_wayland();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -357,12 +435,13 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            status, set_enabled, remove, install, downloads, pick_files, pick_folder, open, find_update, install_update,
+            status, set_enabled, remove, install, forget_unpacked, downloads, pick_files, pick_folder, open, find_update, install_update,
             devices::devices, devices::set_hosting, devices::set_by_hand, devices::forget, devices::find_hosts, devices::pair,
             devices::pair_answer, devices::sync, devices::stop_sync, devices::add_to_steam
         ])
-        .run(tauri::generate_context!())
-        .expect("couldn't start Baffle");
+        .build(tauri::generate_context!())
+        .expect("couldn't start Baffle")
+        .run(|_, event| if matches!(event, tauri::RunEvent::Exit) { mods::forget_unpacked() });
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ const $ = (sel, from = document) => from.querySelector(sel)
 const calm = matchMedia('(prefers-reduced-motion: reduce)')
 const SPRING = getComputedStyle(document.documentElement).getPropertyValue('--spring')
 
-const CATS = { tracks: 'Tracks', bikes: 'Bikes', paints: 'Paints', rider: 'Rider gear', tyres: 'Tyres', misc: 'Other' }
+const CATS = { tracks: 'Tracks', bikes: 'Bikes', paints: 'Paints', rider: 'Rider gear', tyres: 'Tyres', misc: 'Other', plugins: 'Plugins' }
 const SORTS = {
   name: ['Name', (a, b) => a.label.localeCompare(b.label, undefined, { numeric: true })],
   added: ['Newest', (a, b) => b.added - a.added],
@@ -69,6 +69,7 @@ function length(text) {
 const pretty = s => s.replace(/^(MX[123E])OEM_/i, '').replace(/_+/g, ' ')
 const facts = m => (m.category === 'tracks' ? [length(m.length), m.author]
   : m.category === 'paints' ? [m.target && `for ${pretty(m.target)}`]
+  : m.category === 'plugins' ? ['In the game folder']
   : m.category === 'rider' ? [m.rel.split('/')[1]] : [m.year, m.cls, m.author]).concat(size(m.size)).filter(Boolean).join(' · ')
 
 function picture(m) {
@@ -163,7 +164,7 @@ function empty(g) {
       pick, el('button.main', { onclick: () => open('store') }, 'Install with Steam'))
   }
   if (view.find) return say('No match', `Nothing called “${view.find}” in ${view.cat === 'all' ? 'your mods' : CATS[view.cat].toLowerCase()}.`)
-  return say('No mods yet', 'Drop a zip, rar, 7z, pkz or pnt file anywhere in this window.', el('button.main', { onclick: addSheet }, 'Add mods'))
+  return say('No mods yet', me.game_mode ? 'Download some in Desktop Mode, then press Add mods.' : 'Drop a mod anywhere in this window, zipped or not.', el('button.main', { onclick: addSheet }, 'Add mods'))
 }
 
 /** Everything around the list: game art, tabs, counts, the Play button. */
@@ -254,10 +255,14 @@ async function toggle(m, on) {
   m.card.box.disabled = false
 }
 
-async function pickFolder(reset) {
+/** The mods folder, or with `own` the one the game is installed in. */
+async function pickFolder(reset, own = false, game = view.game) {
   try {
-    if (await invoke('pick_folder', { game: view.game, reset })) await load({ entrance: true })
+    if (!await invoke('pick_folder', { game, reset, own })) return false
+    await load({ entrance: true })
+    return true
   } catch (e) { oops(e) }
+  return false
 }
 
 const WAITING = 'Waiting for your answer'
@@ -265,13 +270,14 @@ let run = null // the install that's going. Files added meanwhile join it.
 function install(paths) {
   const game = current()
   if (!game.folder) return notice().set({ kind: 'bad', title: `${game.name} has no mods folder yet`, text: 'Start the game once so it can make one.' })
-  const files = paths.map(path => ({ game, path }))
+  const files = paths.map(path => ({ game, path: path.path ?? path, id: path.id }))
   if (run) { run.files.push(...files); run.tell() } else if (files.length) installAll(files)
 }
 
 async function installAll(files) {
   const job = notice(), added = new Set(), names = [], errors = []
-  let n = 0, title = 'Installing', replaced = 0, note
+  let n = 0, title = 'Installing', replaced = 0, launch
+  const notes = []
   const name = () => files[n].path.split(/[\\/]/).pop()
   const tell = (now = title) => job.set({ kind: 'busy', icon: 'misc', title: title = now, text: name(), share: files.length > 1 && `${n + 1}/${files.length}`, done: title === WAITING ? 0 : null })
   run = { files, tell }
@@ -281,7 +287,9 @@ async function installAll(files) {
       if (!out) continue // they chose not to
       names.push(name())
       replaced += out.replaced
-      note ??= out.note
+      if (out.note) notes.push(out.note)
+      launch ??= out.launch
+      if (files[n].id) remember(files[n].id)
       show(files[n].game.id)
       await load()
       for (const m of current().mods.filter(m => m.enabled && out.installed.some(f => f === m.rel || f.startsWith(m.rel + '/')))) {
@@ -298,25 +306,30 @@ async function installAll(files) {
     const main = mods.length ? mods : paints, only = main.length === 1 && main[0]
     const what = only ? only.label : main.length ? `${main.length} ${mods.length ? 'mods' : 'paints'}` : some(names)
     const extra = mods.length && paints.length && `${paints.length} paint${paints.length === 1 ? '' : 's'}`
-    const text = note ?? [only ? facts(only) : some(main.map(m => m.label)), extra].filter(Boolean).join(' · ')
-    job.set({ kind: 'good', title: `${replaced === names.length ? 'Replaced' : 'Installed'} ${what}`, text })
+    const text = [[only ? facts(only) : some(main.map(m => m.label)), extra].filter(Boolean).join(' · '), ...notes].filter(Boolean).join('\n')
+    job.set({ kind: 'good', slow: notes.length > 0, title: `${replaced === names.length ? 'Replaced' : 'Installed'} ${what}`, text })
   }
   if (errors.length) (names.length ? notice() : job).set({ kind: 'bad', title: `${errors.length === 1 ? 'One file' : `${errors.length} files`} didn't install`, text: errors.join('\n') })
   else if (!names.length) job.close()
+  lookForNew()
   autoSync(true)
+  if (launch) askLaunch(launch)
 }
 
 /** Resolves with what the backend did, or null if a question was cancelled. */
 async function installOne({ game, path }, tell) {
-  const answers = {}
+  const answers = { variants: [] }
   for (;;) {
     tell(answers.replace ? 'Replacing' : 'Installing')
     const out = await invoke('install', { game: game.id, path, answers })
     if (!out.ask && !out.conflicts.length) return { ...out, replaced: !!answers.replace }
     tell(WAITING)
-    const answer = await (out.ask ? askWhere(out.ask) : askReplace(game.id, out.conflicts))
-    if (!answer) return null
-    answers[out.ask?.kind ?? 'replace'] = answer
+    const kind = out.ask?.kind ?? 'replace'
+    const ask = { replace: () => askReplace(game.id, out.conflicts), variant: () => askVariant(out.ask), game: () => askGame(game) }[kind] ?? (() => askWhere(out.ask, game))
+    const answer = await ask()
+    if (answer == null) { invoke('forget_unpacked'); return null }
+    if (kind === 'variant') answers.variants.push(answer)
+    else if (kind !== 'game') answers[kind] = answer
   }
 }
 
@@ -334,7 +347,7 @@ function notice() {
   const box = $('#notices'), badge = el('span.badge'), title = el('b'), text = el('small'), share = el('span.share', { ariaHidden: 'true' })
   const node = el('div.notice', {}, badge, el('div', {}, title, text), share, el('button.icon', { ariaLabel: 'Dismiss', onclick: () => now.stop ? now.stop() : close() }, icon('x')), el('i.bar'))
   let now = {}, timer
-  const wait = () => { clearTimeout(timer); if (now.kind === 'good') timer = setTimeout(close, 4500) }
+  const wait = () => { clearTimeout(timer); if (now.kind === 'good') timer = setTimeout(close, now.slow ? 14000 : 4500) }
   node.onpointerenter = () => clearTimeout(timer)
   node.onpointerleave = wait
 
@@ -396,17 +409,18 @@ function details(m, c) {
   const rows = {
     Author: m.author, Length: length(m.length), Location: m.location, Year: m.year, Class: m.cls,
     For: m.target && pretty(m.target), Size: size(m.size),
-    Added: new Date(m.added * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' }), File: m.rel,
+    Added: new Date(m.added * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' }), File: m.path ?? m.rel,
   }
   const fill = () => {
-    sheet.replaceChildren(
+    sheet.replaceChildren(...[
       el('div.art', {}, picture(m)),
       el('h2', {}, m.label),
       el('label.state', {}, m.category === 'bikes' || m.category === 'tracks' ? 'Load in game' : 'Use in game', el('span.switch', {}, box)),
       el('dl', {}, Object.entries(rows).filter(([, v]) => v).flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)])),
+      m.launch && el('button', { onclick: () => askLaunch(m.launch) }, 'Launch option for Steam'),
       el('footer', {},
         el('button', { onclick: () => open(m.rel, m.enabled) }, icon('folder'), 'Show file'),
-        el('button', { onclick: () => remove(m) }, icon('trash'), 'Move to trash')))
+        el('button', { onclick: () => remove(m) }, icon('trash'), 'Move to trash'))].filter(Boolean))
     sheet.showModal()
   }
   // The card's plate or photo grows into the sheet.
@@ -441,27 +455,80 @@ async function question(build) {
 
 const some = files => files.slice(0, 3).join(', ') + (files.length > 3 ? ` and ${files.length - 3} more` : '')
 
-function askWhere({ kind, files, options }) {
-  const paint = kind === 'paint'
+const PLACES = {
+  'game:plugins': ['Plugins', 'Adds something to the game, in its plugins folder'],
+  'game:': ['The game folder', 'Next to the game\'s .exe'],
+  misc: ['Other', 'Dashes, stands, fonts and such'],
+}
+
+/** A list to choose one of. `rows` are [value, title, text]. */
+function choose({ title, text, rows, ok, extra }) {
   return question(done => {
-    const ok = el('button.main', { disabled: true, onclick: () => done($('input:checked', rows)?.value) }, 'Install here')
-    const rows = el('div.rows', { onchange: () => ok.disabled = false }, options.map(o => {
-      const parts = o.split('/')
-      const title = paint ? pretty(parts.at(-2)) + (parts.at(-1) === 'gloves' ? ' gloves' : '') : parts.at(-1)[0].toUpperCase() + parts.at(-1).slice(1)
-      return el('label.row', {}, el('input', { type: 'radio', name: 'to', value: o }), el('span', {}, el('b', {}, title), el('small', {}, o)))
-    }))
-    const find = el('input', { type: 'search', placeholder: 'Search', ariaLabel: 'Search places', oninput() {
-      for (const r of rows.children) r.hidden = !r.textContent.toLowerCase().includes(this.value.toLowerCase())
+    const go = el('button.main', { disabled: true, onclick: () => done($('input:checked', list)?.value) }, ok)
+    const list = el('div.rows', { onchange: () => go.disabled = false }, rows.map(([value, name, about]) =>
+      el('label.row', {}, el('input', { type: 'radio', name: 'to', value }), el('span', {}, el('b', {}, name), about && el('small', {}, about)))))
+    const find = el('input', { type: 'search', placeholder: 'Search', ariaLabel: 'Search', oninput() {
+      for (const r of list.children) r.hidden = !r.textContent.toLowerCase().includes(this.value.toLowerCase())
     } })
-    const none = !options.length && 'There are no bikes or gear to paint yet. Install the bike first.'
     return [
-      el('h2', {}, paint ? 'Which one is this paint for?' : 'What is in this package?'),
-      el('p', {}, none || `${some(files)} doesn't say. The page you got it from should.`),
-      options.length > 8 && el('label.field', {}, icon('find'), find), rows,
-      el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Cancel'), !none && ok),
+      el('h2', {}, title), el('p', {}, text),
+      rows.length > 12 && el('label.field', {}, icon('find'), find), list,
+      el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Cancel'), extra?.(done), rows.length > 0 && go),
     ].filter(Boolean)
   })
 }
+
+function askWhere({ kind, files, options, skip }, game) {
+  const paint = kind === 'paint'
+  const last = o => o.split('/').at(-1)
+  const rows = options.map(o => {
+    if (o in PLACES && kind === 'place') return [o, ...PLACES[o]]
+    const parts = o.split('/')
+    const title = paint ? pretty(parts.at(-2)) + (last(o) === 'paints' ? '' : ` ${last(o)}`) : last(o)[0].toUpperCase() + last(o).slice(1)
+    return [o, title, o]
+  })
+  return choose({
+    title: paint ? 'Which one is this paint for?' : kind === 'place' ? 'Where does this go?' : 'What is in this package?',
+    text: paint && !options.length ? 'There are no bikes or gear to paint yet. Install the bike first.'
+      : kind === 'place' ? `Baffle doesn't recognise ${some(files)}. The page you got it from should say which ${game.name} folder it goes in.`
+      : `${some(files)} doesn't say. The page you got it from should.`,
+    rows, ok: 'Install here',
+    extra: done => skip && el('button', { onclick: () => done('') }, 'Leave it out'),
+  })
+}
+
+const askVariant = ({ options }) => choose({
+  title: 'Which version do you want?', text: 'There is more than one in it, and only one fits.',
+  rows: options.map(o => [o, o.split('/').at(-1), o.includes('/') && o]), ok: 'Install this one',
+})
+
+/** A plugin goes where the game is, and that isn't always where Steam puts it. */
+const askGame = game => question(done => [
+  el('h2', {}, `Where is ${game.name} installed?`),
+  el('p', {}, `This goes in the game's own folder, and Baffle can't find it. Choose the folder with ${game.name.replace(' ', '').toLowerCase()}.exe in it.`),
+  el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Cancel'),
+    el('button.main', { autofocus: true, onclick: async () => { if (await pickFolder(false, true, game.id)) done(true) } }, 'Choose folder')),
+])
+
+/** Proton needs to be told about a .dll that a mod brings along. */
+/** The Deck's web view may not have the clipboard API, or refuse it. */
+async function copy(text) {
+  try { return await navigator.clipboard.writeText(text) } catch {}
+  const box = el('textarea', { value: text, style: 'user-select: text; -webkit-user-select: text' })
+  $('#ask').append(box)
+  box.select()
+  const ok = document.execCommand('copy')
+  box.remove()
+  if (!ok) throw 'Couldn\'t copy it. Type it in Steam as it\'s shown here.'
+}
+
+const askLaunch = text => question(done => [
+  el('h2', {}, 'One more step in Steam'),
+  el('p', {}, 'Proton only loads this mod when Steam starts the game with a launch option. In your library, open the game\'s Properties and put this under Launch Options:'),
+  el('p', {}, el('b', {}, text)),
+  el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Close'),
+    el('button.main', { autofocus: true, onclick() { copy(text).then(() => { this.textContent = 'Copied' }, oops) } }, 'Copy')),
+])
 
 function askReplace(id, conflicts) {
   const { mods } = games.find(g => g.id === id)
@@ -475,23 +542,46 @@ function askReplace(id, conflicts) {
   ])
 }
 
+// Downloads that have been installed, so they aren't offered as new.
+const downloadId = f => `${f.name}/${f.size}/${f.added}`
+const had = () => new Set(JSON.parse(localStorage.had ?? '[]'))
+const remember = id => localStorage.had = JSON.stringify([...had().add(id)].slice(-500))
+
+/** Puts a dot on Add mods when something was downloaded since the last look. */
+async function lookForNew() {
+  localStorage.since ??= localStorage.looked ??= Date.now()
+  const known = had(), found = await invoke('downloads').catch(() => [])
+  $('#add').classList.toggle('fresh', found.some(f => f.added * 1000 > localStorage.looked && !known.has(downloadId(f))))
+}
+
 async function addSheet() {
   const g = current()
-  const rows = el('div.rows', {}, el('p.row', {}, 'Looking in your Downloads folder'))
+  const rows = el('div.rows', {}, el('p.row', {}, 'Looking for downloads'))
+  const all = el('button', { hidden: true })
   const picked = question(done => [
     el('h2', {}, `Add mods to ${g.name}`),
-    el('p', {}, 'Drop files anywhere in the window, or pick from here.'),
+    el('p', {}, me.game_mode ? 'These are in your Downloads, on the desktop and on the SD card.' : 'Drop files anywhere in the window, or pick from here.'),
     rows,
-    el('footer', {},
-      el('button.quiet', { onclick: () => open('site') }, `Browse ${new URL(g.site).host}`),
-      el('button.main', { autofocus: true, onclick: async () => { const f = await invoke('pick_files'); if (f.length) done(f) } }, 'Choose files')),
+    // Game Mode has no way to use a file window.
+    el('footer', {}, ...me.game_mode ? [el('button.quiet', { onclick: () => done(null) }, 'Close'), all] : [
+      el('button.quiet', { onclick: () => open('site') }, `Browse ${new URL(g.site).host}`), all,
+      el('button.main', { autofocus: true, onclick: async () => { const f = await invoke('pick_files'); if (f.length) done(f) } }, 'Choose files')]),
   ])
   invoke('downloads').then(found => {
-    rows.replaceChildren(...found.map(f => el('div.row', {},
-      el('span', {}, el('b', { title: f.name }, f.name), el('small', {}, `${size(f.size)}, ${new Date(f.added * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' })}`)),
-      el('button', { onclick() { this.disabled = true; $('#ask').close(); install([f.path]) } }, 'Install'))))
+    const since = localStorage.since ?? 0, known = had()
+    localStorage.looked = Date.now()
+    $('#add').classList.remove('fresh')
+    const put = files => { $('#ask').close(); install(files.map(f => ({ path: f.path, id: downloadId(f) }))) }
+    const fresh = found.filter(f => f.added * 1000 > since && !known.has(downloadId(f)))
+    rows.replaceChildren(...found.map(f => {
+      const done = known.has(downloadId(f))
+      return el('div.row', {},
+        el('span', {}, el('b', { title: f.name }, f.name), el('small', {}, [fresh.includes(f) && 'New', done && 'Installed', size(f.size), new Date(f.added * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' })].filter(Boolean).join(' · '))),
+        el('button', { onclick: () => put([f]) }, done ? 'Again' : 'Install'))
+    }))
     if (!found.length) rows.replaceChildren(el('p.row', {}, 'No mods in your Downloads folder.'))
-  })
+    if (fresh.length > 1) Object.assign(all, { hidden: false, textContent: `Install ${fresh.length} new`, onclick: () => put(fresh) })
+  }).catch(oops)
   const files = await picked
   if (files) install(files)
 }
@@ -503,6 +593,7 @@ function menu() {
     g.folder && item('Open mods folder', () => open('folder')),
     item('Change mods folder', () => pickFolder(false)),
     g.picked && item('Find mods folder for me', () => pickFolder(true)),
+    g.installed ? item('Open game folder', () => open('game folder')) : item('Choose game folder', () => pickFolder(false, true)),
     item(`Browse ${new URL(g.site).host}`, () => open('site')),
     item('Sync with another device', devicesSheet),
     me.can_add_to_steam && item('Add Baffle to Steam', () => invoke('add_to_steam').catch(oops)),
@@ -744,7 +835,7 @@ const PAD = {
   3: outside(() => typeIn($('#find input'))),
   4: outside(() => next($('#games'), -1)), 5: outside(() => next($('#games'), 1)),
   6: outside(() => next($('#tabs'), -1)), 7: outside(() => next($('#tabs'), 1)),
-  9: () => layer() === document.body ? $('#more').click() : back(),
+  8: outside(() => $('#add').click()), 9: () => layer() === document.body ? $('#more').click() : back(),
   12: () => go(0, -1), 13: () => go(0, 1), 14: () => go(-1, 0), 15: () => go(1, 0),
 }
 const held = {} // button -> when it does its thing again
@@ -829,7 +920,7 @@ addEventListener('keydown', e => {
 })
 addEventListener('contextmenu', e => { if (!e.target.matches('input')) e.preventDefault() })
 addEventListener('resize', () => { if (current()) { mark($('#games'), view.game); mark($('#tabs'), view.cat) } })
-addEventListener('focus', () => { load(); autoSync() }) // mods may have changed, or the game may have run, while we were away
+addEventListener('focus', () => { load(); autoSync(); lookForNew() }) // mods may have changed, or the game may have run, while we were away
 addEventListener('pointermove', () => document.documentElement.classList.remove('pad'))
 addEventListener('gamepadconnected', listen)
 $('#devices').onclick = devicesSheet
@@ -864,4 +955,5 @@ await document.fonts.ready
 render({ entrance: true })
 sayUpdated()
 autoSync()
+lookForNew()
 offerUpdate().catch(console.warn) // offline is fine
