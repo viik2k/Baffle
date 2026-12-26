@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 static N: AtomicU32 = AtomicU32::new(0);
 
 /// A scratch folder holding `files`, each containing its own path.
-fn tree(files: &[&str]) -> TempDir {
+pub fn tree(files: &[&str]) -> TempDir {
     let n = N.fetch_add(1, Ordering::Relaxed);
     let t = TempDir(std::env::temp_dir().join(format!("baffle-test-{}-{n}", std::process::id())));
     add(&t.0, files, "");

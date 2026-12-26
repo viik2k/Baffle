@@ -1,6 +1,6 @@
 [package]
 name = "baffle"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Mod manager for GP Bikes and MX Bikes"
@@ -12,10 +12,13 @@ default = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+getrandom = "0.4"
 image = { version = "0.25", default-features = false, features = ["tga", "png", "jpeg"] }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
