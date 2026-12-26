@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Install Baffle
+Comment=Installs or updates Baffle, the mod manager for GP Bikes and MX Bikes
+Icon=system-software-install
+Terminal=true
+Exec=bash -c "set -o pipefail; curl -fsSL https://github.com/viik2k/Baffle/releases/latest/download/install-steam-deck.sh | bash || echo 'Baffle was not installed. Is the Deck online?'; echo; read -n 1 -rsp 'Press any key to close this window.'"

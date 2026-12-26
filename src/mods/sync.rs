@@ -8,7 +8,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 
 /// By lowercase path, because Windows and the games don't tell "Paints" from "paints".
 pub type Units = BTreeMap<String, Unit>;
@@ -139,7 +138,7 @@ fn walk(base: &Path, dir: &Path, cat: &'static str, depth: usize, unit: Option<&
 }
 
 /// Size and time of the last change, in nanoseconds since 1970.
-fn stamp(path: &Path) -> std::io::Result<(u64, u64)> {
+pub fn stamp(path: &Path) -> std::io::Result<(u64, u64)> {
     let m = path.metadata()?;
     let at = m.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default();
     Ok((m.len(), at.as_nanos() as u64))
@@ -241,9 +240,11 @@ pub fn base(here: &Units, host: &Units, steps: &[(String, Step)], failed: &BTree
 // ---------------------------------------------------------------- doing it
 
 /// Where files wait until a unit is complete. Next to the mods folder, so putting them in place is
-/// a rename. Only one sync runs at a time, so what's in there is left from one that was killed.
+/// a rename. A second Baffle can be syncing too, so each has its own.
 pub fn staging(mods: &Path) -> R<Staging> {
-    let dir = Staging(mods.parent().ok_or("The mods folder can't be a drive root")?.join(".baffle-sync"));
+    let home = mods.parent().ok_or("The mods folder can't be a drive root")?;
+    sweep(home, ".baffle-sync");
+    let dir = Staging(home.join(format!(".baffle-sync-{}", std::process::id())));
     let _ = fs::remove_dir_all(&dir.0);
     fs::create_dir_all(&dir.0).map_err(|e| format!("Can't write to {}: {e}", dir.0.display()))?;
     Ok(dir)

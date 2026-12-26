@@ -6,9 +6,11 @@ Mod manager for GP Bikes and MX Bikes, on Linux (Steam/Proton), Steam Deck and W
 
 ![GP Bikes mods in Baffle](docs/gp-bikes.png)
 
-- **Install** a zip, rar, 7z, pkz, pnt or folder: drop it on the window, or press Add mods. If a file doesn't say where it goes, Baffle asks.
-- **Switch mods off** without deleting them. Their files move to `mods.disabled`, next to `mods`, which the game doesn't read.
-- **Undo is the trash.** Replaced and removed mods go there.
+- **Install** any mod: drop it on the window, or press Add mods. Bikes, tracks, paints, gear, plugins, ReShade, menus and sounds, zipped or not, and packs of several archives in one. Baffle works out what it is, and asks when it can't tell.
+- **Switch mods off** without deleting them. Their files move to `mods.disabled`, next to `mods`, which the game doesn't read. Plugins and other mods in the game's own folder can be switched off too, and the game's own files they replaced come back.
+- **Switch many at once.** Filter or search, then press ⋯ and switch off everything in the list. Undo puts each mod back how it was.
+- **Mod sets.** Save what's on as "Race night" or "MX practice", then switch between them from the ⋯ menu. Mods you add later stay how they are.
+- **Undo is the trash.** Replaced and removed mods go there, and the message after removing one has an Undo button.
 - **Syncs with your other device.** Install a mod on the PC and it's on the Steam Deck too, straight over your own network.
 - **Updates itself.** When there's a new release, a button shows up in the title bar.
 
@@ -18,6 +20,7 @@ Mod manager for GP Bikes and MX Bikes, on Linux (Steam/Proton), Steam Deck and W
 
 Get it from [Releases](https://github.com/viik2k/Baffle/releases/latest).
 
+- **Steam Deck:** `Baffle-Steam-Deck-Installer.desktop`. See [below](#steam-deck).
 - **Linux:** the `.AppImage`. Put it where you want to keep it, make it executable and run it. The first start adds Baffle to the app menu and the desktop. If you move the file, start it once from its new place and the icons follow. It needs `bsdtar` (Debian and Ubuntu: `libarchive-tools`; Arch: `libarchive`).
 - **Windows:** the `-setup.exe`. It isn't code-signed, so SmartScreen will warn you. Windows is new and has had little testing.
 
@@ -27,10 +30,16 @@ Keys: `/` search, `Ctrl+1` GP Bikes, `Ctrl+2` MX Bikes, arrows to move around.
 
 ## Steam Deck
 
-1. In Desktop Mode, download the `.AppImage`, make it executable and start it.
-2. Press ⋯ and then *Add Baffle to Steam*. Now it's in Game Mode as well.
+1. In Desktop Mode, download [Baffle-Steam-Deck-Installer.desktop](https://github.com/viik2k/Baffle/releases/latest/download/Baffle-Steam-Deck-Installer.desktop).
+2. Double-click it in your Downloads folder, and choose to run it if you're asked.
 
-There it fills the screen and works with the controller: A opens, B goes back, X switches a mod on or off, Y searches, LB and RB change the game, LT and RT the filter. Start each game once first, so it can make its mods folder.
+It downloads Baffle to `~/Applications`, adds it to Steam and starts it. Running it again updates or repairs it. It needs no password.
+
+Chrome saves the file with `.download` at the end; rename it to end in `.desktop`. Or skip the file and paste this in Konsole:
+
+    curl -fsSL https://github.com/viik2k/Baffle/releases/latest/download/install-steam-deck.sh | bash
+
+In Game Mode Baffle fills the screen and works with the controller: A opens, B goes back, X switches a mod on or off, Y searches, LB and RB change the game, LT and RT the filter, the View button adds mods. Add mods lists what's in Downloads, on the desktop and on the SD card, and installs everything new at once. Start each game once first, so it can make its mods folder.
 
 ## Sync two devices
 
@@ -43,6 +52,7 @@ The Deck then shows what would be copied, and copies it when you agree. After th
 - New and changed mods go both ways. If a mod changed on both, the host's version wins.
 - A mod deleted on one is deleted on the other. Deleted and replaced mods go to the trash there.
 - If a mods folder turns up empty or somewhere else, nothing is deleted. Baffle asks first, as if it was the first time.
+- Plugins and other mods in the game's own folder aren't synced. Install those on each.
 - Switching mods on and off stays separate, so the Deck can run fewer of them.
 
 It works between any two devices, not only with a Deck. Everything is encrypted, and only devices you said yes to get in.
@@ -51,8 +61,11 @@ If the host isn't found: both have to be on the same network, and the host's fir
 
 ## Which mods folder
 
-The one you chose in the menu, else `folder=` under `[mods]` in the game's .ini, else `Documents/PiBoSo/<game>/mods`.
+The one you chose in the menu (choosing the game's folder in Documents works too), else `folder=` under `[mods]` in the game's .ini, else `Documents/PiBoSo/<game>/mods`.
+It can be a link to another drive.
 On Linux that is looked for inside the game's Proton prefix first, then in your own Documents.
+
+Plugins (`.dlo`), ReShade and changed menus go in the folder the game is installed in. Baffle finds that through Steam, or you choose it in the menu. What it put there is written down in `.baffle` in that folder. Under Proton a mod with its own `.dll` also needs a launch option in Steam, which Baffle shows you.
 
 ## Build
 
@@ -62,11 +75,14 @@ On Linux that is looked for inside the game's Proton prefix first, then in your 
 Needs Rust and `bsdtar`. On Linux also the WebKitGTK 4.1 development package. A copy built this way doesn't update itself.
 
 - `src/mods.rs`: finds, installs, moves and removes mods. No UI code.
+- `src/mods/detect.rs`: works out what's in an archive and where it goes.
+- `src/mods/game.rs`: plugins and other mods in the game's own folder.
 - `src/main.rs`: finds the games, updates, and the commands the UI calls.
 - `src/mods/sync.rs`: compares the mods of two devices and puts what arrives in place.
 - `src/link.rs`: finding, pairing with and talking to the other device.
 - `src/devices.rs`: remembers devices, spots a Steam Deck, and the commands for both.
 - `src/shortcuts.rs`: the menu entry and desktop icon on Linux.
+- `steam-deck/`: the Steam Deck installer, which every release includes.
 - `ui/`: the interface. Plain HTML, CSS and JS, no build step.
 
 ## Release
@@ -74,7 +90,7 @@ Needs Rust and `bsdtar`. On Linux also the WebKitGTK 4.1 development package. A 
 Changes collect on `staging`, so one release ships them together. `main` is what's released.
 
 1. On `staging`, raise `version` in `Cargo.toml`, run `cargo build`, commit.
-2. `git switch main && git merge staging && git tag v0.2.0 && git push origin main v0.2.0`. GitHub builds and signs a draft release.
+2. `git switch main && git merge staging && git tag v0.3.0 && git push origin main v0.3.0`. GitHub builds and signs a draft release.
 3. Try the draft, then publish it. Every installed copy offers it from then on.
 
 Updates are signed with the `TAURI_SIGNING_PRIVATE_KEY` repository secret. If that key is lost, installed copies can't be updated any more.
