@@ -62,7 +62,8 @@ fn all(d: &Fake) -> Vec<String> {
         for e in fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
             if p.is_dir() { walk(&p, base, out) } else {
-                out.push(format!("{}={}", p.strip_prefix(base).unwrap().display(), fs::read_to_string(&p).unwrap()));
+                let rel = p.strip_prefix(base).unwrap().display().to_string().replace('\\', "/"); // Windows
+                out.push(format!("{rel}={}", fs::read_to_string(&p).unwrap()));
             }
         }
     }
