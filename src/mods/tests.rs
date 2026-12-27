@@ -30,7 +30,9 @@ fn all(t: &TempDir) -> Vec<String> {
     files_under(&t.0).iter().map(|f| slashes(f.strip_prefix(&t.0).unwrap()))
         .filter(|f| f.starts_with("mods")).collect()
 }
+/// Locked like in the app: all installs share what's kept unpacked for a question.
 fn put(t: &TempDir, src: &Path, a: Answers) -> R<Outcome> {
+    let _lock = busy();
     install(&t.0.join("mods"), None, src, &a)
 }
 fn rels(t: &TempDir) -> Vec<(String, &'static str, bool)> {
@@ -166,6 +168,7 @@ fn asks_about_what_it_doesnt_know() {
     add(&t.0, &["notes.txt", "x/sponsors.pak"], "");
     assert!(put(&t, &t.0.join("notes.txt"), Answers::default()).unwrap_err().contains("only things to read"));
     assert!(put(&t, &t.0.join("x"), Answers::default()).unwrap_err().contains("different game"));
+    let _lock = busy();
     forget_unpacked();
 }
 
@@ -229,6 +232,7 @@ fn with_game() -> (TempDir, PathBuf) {
     (t, game)
 }
 fn put_both(t: &TempDir, src: &Path, a: Answers) -> R<Outcome> {
+    let _lock = busy();
     install(&t.0.join("mods"), Some(&t.0.join("game")), src, &a)
 }
 fn game_files(t: &TempDir) -> Vec<String> {
@@ -245,7 +249,7 @@ const PROJECT: [&str; 6] = [
 fn a_plugin_installs_switches_off_and_goes_without_a_trace() {
     let (t, game) = with_game();
     let zip = archive(&t, "1794501261-projectgpb2-v2.zip", &PROJECT);
-    assert_eq!(install(&t.0.join("mods"), None, &zip, &Answers::default()).unwrap().ask.unwrap().kind, "game");
+    assert_eq!(put(&t, &zip, Answers::default()).unwrap().ask.unwrap().kind, "game");
     let out = put_both(&t, &zip, Answers::default()).unwrap();
     assert_eq!(out.installed, ["game:ProjectGPB2"]);
     assert!(out.note.is_none(), "{out:?}");
@@ -373,4 +377,182 @@ fn ini() {
     let text = "[a]\nname=no\n[Info]\nname = Assen ; note\n[ui]\npic=x.tga";
     assert_eq!(ini_get(text, "info", "name").as_deref(), Some("Assen"));
     assert_eq!(ini_get(text, "ui", "name"), None);
+}
+
+/// A folder on another filesystem, or None where there isn't one to test with.
+#[cfg(target_os = "linux")]
+fn other_drive() -> Option<TempDir> {
+    use std::os::unix::fs::MetadataExt;
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dir = TempDir(PathBuf::from(format!("/dev/shm/baffle-test-{}-{n}", std::process::id())));
+    fs::create_dir_all(&dir.0).ok()?;
+    (dir.0.metadata().ok()?.dev() != std::env::temp_dir().metadata().ok()?.dev()).then_some(dir)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mods_folder_linked_to_another_drive() {
+    let Some(far) = other_drive() else { return };
+    let t = tree(&[]);
+    let mods = t.0.join("mods");
+    fs::remove_dir(&mods).unwrap();
+    std::os::unix::fs::symlink(&far.0, &mods).unwrap();
+    let zip = archive(&t, "v1.zip", &["Foo/Foo.map", "Foo/Foo.ini"]);
+    put(&t, &zip, Answers::default()).unwrap();
+    let on = far.0.join("tracks/Foo/Foo.map");
+    let mut locked = on.metadata().unwrap().permissions();
+    locked.set_readonly(true);
+    fs::set_permissions(&on, locked).unwrap();
+    let time = on.metadata().unwrap().modified().unwrap();
+    set_enabled(&mods, "tracks/Foo", false).unwrap();
+    assert!(!on.exists() && t.0.join("mods.disabled/tracks/Foo/Foo.map").is_file());
+    set_enabled(&mods, "tracks/Foo", true).unwrap();
+    assert_eq!(on.metadata().unwrap().modified().unwrap(), time, "or every sync reads it again");
+    put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(files_under(&far.0).len(), 2);
+
+    // One that can't go puts back the ones that went, across drives too.
+    add(&t.0, &["mods.disabled/tracks/Foo/Foo.map"], "");
+    let before = files_under(&far.0);
+    assert!(set_enabled(&mods, "tracks/Foo", false).is_err());
+    assert_eq!(files_under(&far.0), before);
+    assert_eq!(files_under(&t.0.join("mods.disabled")).len(), 1);
+}
+
+#[test]
+fn switching_doesnt_make_a_mod_new() {
+    let t = tree(&["mods/tracks/T/a.map", "mods/tracks/T/b.ini"]);
+    let mods = t.0.join("mods");
+    let added = list(&mods)[0].added;
+    std::thread::sleep(Duration::from_millis(1100));
+    set_enabled(&mods, "tracks/T", false).unwrap();
+    set_enabled(&mods, "tracks/T", true).unwrap();
+    assert_eq!(list(&mods)[0].added, added);
+}
+
+#[test]
+fn a_track_named_like_a_group_leaves_the_group_alone() {
+    let t = tree(&["mods/tracks/supercross/A/a.map", "mods/tracks/supercross/b.pkz"]);
+    let zip = archive(&t, "x.zip", &["Supercross/supercross.map", "Supercross/supercross.ini"]);
+    let out = put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert!(out.conflicts.is_empty());
+    for f in ["mods/tracks/supercross/A/a.map", "mods/tracks/supercross/b.pkz"] { assert!(t.0.join(f).exists(), "{f}") }
+}
+
+#[test]
+fn removing_a_plugin_keeps_what_another_wrote() {
+    let t = tree(&["game/mxbikes.exe"]); // no plugins folder yet, so the first mod brings it
+    let game = t.0.join("game");
+    put_both(&t, &archive(&t, "a.zip", &["plugins/Alpha64.dlo"]), Answers::default()).unwrap();
+    put_both(&t, &archive(&t, "b.zip", &["plugins/Bravo64.dlo", "plugins/Bravo/b.fnt"]), Answers::default()).unwrap();
+    add(&game, &["plugins/Bravo/settings.ini"], "");
+    game::remove(&game, "Alpha").unwrap();
+    assert_eq!(game_files(&t), ["mxbikes.exe", "plugins/Bravo/b.fnt", "plugins/Bravo/settings.ini", "plugins/Bravo64.dlo"]);
+}
+
+#[test]
+fn text_from_old_windows_programs() {
+    let t = tree(&["mods/tracks/T/T.map", "mods/tracks/U/U.map"]);
+    fs::write(t.0.join("mods/tracks/T/T.ini"), b"[info]\r\nname=Aut\xf3dromo\r\n").unwrap();
+    fs::write(t.0.join("mods/tracks/U/U.ini"), "\u{feff}[info]\nname=Le Mans \u{e9}").unwrap();
+    let names: Vec<_> = list(&t.0.join("mods")).into_iter().filter_map(|i| i.meta.title).collect();
+    assert_eq!(names, ["Aut\u{f3}dromo", "Le Mans \u{e9}"]);
+}
+
+#[test]
+fn switching_many_at_once() {
+    let t = tree(&[
+        "mods/bikes/A/x.hrc", "mods/bikes/A/paints/p.pnt", "mods/tracks/T/a.map", "mods/tracks/U.pkz",
+        "mods.disabled/tracks/U.pkz", // on and off at once, so this one can't
+    ]);
+    let mods = t.0.join("mods");
+    let errors = set_all(&mods, ["bikes/A", "bikes/A/paints/p.pnt", "tracks/U.pkz", "tracks/T"].into_iter(), false);
+    assert!(errors.len() == 1 && errors[0].contains("U.pkz"), "{errors:?}");
+    assert_eq!(all(&t), ["mods/tracks/U.pkz", "mods.disabled/bikes/A/paints/p.pnt", "mods.disabled/bikes/A/x.hrc", "mods.disabled/tracks/T/a.map", "mods.disabled/tracks/U.pkz"]);
+    assert!(set_all(&mods, ["bikes/A", "bikes/A/paints/p.pnt", "tracks/T"].into_iter(), true).is_empty());
+    assert!(!t.0.join("mods.disabled/bikes").exists());
+    assert_eq!(set_all(&mods, ["bikes/Gone.pkz", "../x"].into_iter(), true).len(), 2);
+}
+
+const BIKE: [&str; 3] = ["KTM/model.edf", "KTM/chassis.hrc", "KTM/v4.engn"];
+
+#[test]
+fn a_mod_that_comes_as_a_package_and_as_a_folder() {
+    let yes = || Answers { replace: true, ..Default::default() };
+    // A folder over a package, one that's switched off too.
+    for off in ["mods", "mods.disabled"] {
+        let t = tree(&[&format!("{off}/tracks/Foo.pkz"), "mods/tracks/Foo v1.pkz"]);
+        let zip = archive(&t, "v2.zip", &["Foo/Foo.map", "Foo/Foo.ini"]);
+        assert_eq!(put(&t, &zip, Answers::default()).unwrap().conflicts, ["tracks/Foo.pkz"]);
+        put(&t, &zip, yes()).unwrap();
+        assert_eq!(all(&t), ["mods/tracks/Foo/Foo.ini", "mods/tracks/Foo/Foo.map", "mods/tracks/Foo v1.pkz"]);
+    }
+    // And a package over a folder. The bike's paints stay, and work with either.
+    let t = tree(&["mods/tracks/Foo/Foo.map", "mods/tracks/Foo/Foo.ini", "mods/bikes/KTM/paints/red.pnt"]);
+    for f in BIKE { add(&t.0, &[&format!("mods/bikes/{f}")], "") }
+    let zip = archive(&t, "v2.zip", &["mods/tracks/Foo.pkz", "mods/bikes/KTM.pkz"]);
+    assert_eq!(put(&t, &zip, Answers::default()).unwrap().conflicts, ["bikes/KTM", "tracks/Foo"]);
+    put(&t, &zip, yes()).unwrap();
+    assert_eq!(all(&t), ["mods/bikes/KTM/paints/red.pnt", "mods/bikes/KTM.pkz", "mods/tracks/Foo.pkz"]);
+    assert!(!t.0.join("mods/tracks/Foo").exists());
+
+    // A folder with a few files for a packaged bike, like other sounds, isn't the bike.
+    let t = tree(&["mods/bikes/KTM.pkz"]);
+    put(&t, &archive(&t, "s.zip", &["mods/bikes/KTM/engine.scl"]), Answers::default()).unwrap();
+    assert!(put(&t, &archive(&t, "KTM.zip", &["mods/bikes/KTM.pkz"]), yes()).is_ok());
+    assert_eq!(all(&t), ["mods/bikes/KTM/engine.scl", "mods/bikes/KTM.pkz"]);
+}
+
+#[test]
+fn a_new_version_of_a_bike_leaves_no_old_files() {
+    let t = tree(&["mods/bikes/KTM/old.edf", "mods/bikes/KTM/sub/old.tga", "mods/bikes/KTM/paints/red.pnt"]);
+    for f in BIKE { add(&t.0, &[&format!("mods/bikes/{f}")], "") }
+    // Another engine goes over the bike. The rest of it stays.
+    put(&t, &archive(&t, "e.zip", &["mods/bikes/KTM/v4.engn", "mods/bikes/KTM/chassis.hrc"]), Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t).len(), 6);
+    put(&t, &archive(&t, "v2.zip", &BIKE), Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t), ["mods/bikes/KTM/chassis.hrc", "mods/bikes/KTM/model.edf", "mods/bikes/KTM/paints/red.pnt", "mods/bikes/KTM/v4.engn"]);
+    assert!(!t.0.join("mods/bikes/KTM/sub").exists());
+}
+
+#[test]
+fn the_folder_someone_meant() {
+    let t = tree(&["GP Bikes/global.ini", "GP Bikes/mods/tracks/a.pkz", "Other/tracks/b.pkz", "Other/mods/x"]);
+    let at = |p: &str| slashes(meant(&t.0.join(p)).strip_prefix(&t.0).unwrap());
+    for (chosen, want) in [("GP Bikes", "GP Bikes/mods"), ("GP Bikes/mods", "GP Bikes/mods"), ("GP Bikes/mods/tracks", "GP Bikes/mods"), ("Other", "Other"), ("Gone", "Gone")] {
+        assert_eq!(at(chosen), want);
+    }
+}
+
+#[test]
+fn a_second_baffle_waits() {
+    let mine = busy();
+    let other = File::options().read(true).append(true).open(lock_file()).unwrap();
+    assert!(other.try_lock().is_err());
+    drop(mine);
+    other.lock().unwrap(); // or this never ends
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn file_names_from_old_zip_programs() {
+    use std::os::unix::ffi::OsStrExt;
+    let (t, from) = (tree(&[]), tree(&[]));
+    // "Montaña" in the DOS code page, then in the Windows one.
+    for (n, name) in [&b"Monta\xa4a"[..], b"Monta\xf1a"].into_iter().enumerate() {
+        let raw = |ext: &[u8]| OsStr::from_bytes(&[name, ext].concat()).to_owned();
+        let src = from.0.join(n.to_string());
+        fs::create_dir_all(src.join(raw(b""))).unwrap();
+        for ext in [&b".map"[..], b".ini"] { fs::write(src.join(raw(b"")).join(raw(ext)), "x").unwrap() }
+        put(&t, &src, Answers { replace: true, ..Default::default() }).unwrap();
+        assert_eq!(all(&t), ["mods/tracks/Montaña/Montaña.ini", "mods/tracks/Montaña/Montaña.map"]);
+    }
+    // Copied in by hand, it can still be switched and removed.
+    let mods = t.0.join("mods");
+    fs::write(mods.join("tracks").join(OsStr::from_bytes(b"N\xfcrburg.pkz")), "x").unwrap();
+    let rel = list(&mods).into_iter().find(|i| i.rel.ends_with(".pkz")).unwrap().rel;
+    set_enabled(&mods, &rel, false).unwrap();
+    set_enabled(&mods, &rel, true).unwrap();
+    remove(&mods, &rel, true).unwrap();
+    assert_eq!(all(&t).len(), 2);
 }

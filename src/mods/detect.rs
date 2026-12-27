@@ -71,8 +71,16 @@ pub fn clean(name: &str) -> &str {
 
 /// Whether a list of files is worth offering as a mod.
 pub fn looks_like_mod(names: &str) -> bool {
-    let special = |p: &Path| any_ext(p, &ARCHIVES) || (is_ours(p) && !any_ext(p, &["wav", "tga", "map"])) || is_proxy(p);
-    names.lines().map(Path::new).any(special)
+    names.lines().map(Path::new).any(|p| any_ext(p, &ARCHIVES) || is_mod_file(p) || is_proxy(p))
+}
+/// A file that only these games' mods have.
+pub fn is_mod_file(p: &Path) -> bool {
+    is_ours(p) && !any_ext(p, &["wav", "tga", "map"])
+}
+/// Whether a folder is one mod, by the files directly in it. With downloads among them it isn't.
+pub fn is_mod(dir: &Path) -> bool {
+    let files: Vec<_> = children(dir).into_iter().filter(|p| p.is_file()).collect();
+    content(dir, &files.iter().collect::<Vec<_>>()).is_some() && !files.iter().any(|f| any_ext(f, &ARCHIVES) || has_ext(f, "pkz"))
 }
 
 enum Root { Mods, Game }
