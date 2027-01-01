@@ -11,6 +11,7 @@ Mod manager for GP Bikes and MX Bikes, on Linux (Steam/Proton), Steam Deck and W
 - **Switch mods off** without deleting them. Their files move to `mods.disabled`, next to `mods`, which the game doesn't read. Plugins and other mods in the game's own folder can be switched off too, and the game's own files they replaced come back.
 - **Switch many at once.** Filter or search, then press ⋯ and switch off everything in the list. Undo puts each mod back how it was.
 - **Mod sets.** Save what's on as "Race night" or "MX practice", then switch between them from the ⋯ menu. Mods you add later stay how they are.
+- **Find doubles.** In the ⋯ menu: mods that are there twice, and paints for bikes you've removed, with the space they use.
 - **Undo is the trash.** Replaced and removed mods go there, and the message after removing one has an Undo button.
 - **Syncs with your other device.** Install a mod on the PC and it's on the Steam Deck too, straight over your own network.
 - **Updates itself.** When there's a new release, a button shows up in the title bar.
@@ -67,8 +68,21 @@ The Deck then shows what would be copied, and copies it when you agree. After th
 - New and changed mods go both ways. If a mod changed on both, the host's version wins.
 - A mod deleted on one is deleted on the other. Deleted and replaced mods go to the trash there.
 - If a mods folder turns up empty or somewhere else, nothing is deleted. Baffle asks first, as if it was the first time.
-- Plugins and other mods in the game's own folder aren't synced. Install those on each.
+- Plugins and other mods in the game's own folder sync only if you turn on *Sync plugins too* on both devices. See below.
 - Switching mods on and off stays separate, so the Deck can run fewer of them.
+- Mod sets go both ways too. Deleting one deletes it on both, and if a set changed on both, the host's version wins.
+
+### Plugins
+
+Plugins are programs that run with the game, so *Sync plugins too* starts off. Turn it on for a device you trust.
+
+- Only what Baffle installed is synced. Plugins copied in by hand stay where they are.
+- The device that connects lists each copy and deletion, and does the ones you tick. It doesn't do any by itself.
+- The host takes what that device sends while its switch is on.
+- A new version of a plugin brings its own settings files. The old ones go to the trash.
+- A reinstalled game folder deletes nothing on the other device.
+
+Both devices need the same version of the sync, so update both when Baffle says they differ.
 
 It works between any two devices, not only with a Deck. Everything is encrypted, and only devices you said yes to get in.
 
@@ -92,10 +106,13 @@ Needs Rust and `bsdtar`. On Linux also the WebKitGTK 4.1 development package. A 
 - `src/mods.rs`: finds, installs, moves and removes mods. No UI code.
 - `src/mods/detect.rs`: works out what's in an archive and where it goes.
 - `src/mods/game.rs`: plugins and other mods in the game's own folder.
+- `src/mods/doubles.rs`: finds what's there twice.
 - `src/main.rs`: finds the games, updates, and the commands the UI calls.
 - `src/mods/import.rs`: finds mods in other places and brings them in.
 - `src/mods/sync.rs`: compares the mods of two devices and puts what arrives in place.
+- `src/sets.rs`: saves mod sets, and merges those of two devices.
 - `src/link.rs`: finding, pairing with and talking to the other device.
+- `src/link/plugins.rs`: the part of a sync for the game's own folder.
 - `src/devices.rs`: remembers devices, spots a Steam Deck, and the commands for both.
 - `src/shortcuts.rs`: the menu entry and desktop icon on Linux.
 - `steam-deck/`: the Steam Deck installer, which every release includes.

@@ -104,6 +104,8 @@ input[type=search], input[type=text] { flex: 1; min-width: 0; border: 0; outline
 #list section { margin-bottom: 30px }
 #list h2 { display: flex; gap: 8px; align-items: baseline; margin-bottom: 12px; font-size: 16px }
 #list h2 small { color: var(--dim); font-weight: 400; font-size: 13px }
+#list .owner { margin: 16px 0 8px; color: var(--dim); font-size: 13px; font-weight: 600 }
+#list h2 + .owner, #list section > .owner:first-child { margin-top: 0 }
 .grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)) }
 .grid.tracks { grid-template-columns: repeat(auto-fill, minmax(268px, 1fr)); gap: 14px }
 
@@ -189,6 +191,8 @@ dialog .state { display: flex; align-items: center; justify-content: space-betwe
 ::view-transition-group(art) { animation-duration: .5s; animation-timing-function: var(--spring) }
 ::view-transition-old(art), ::view-transition-new(art) { height: 100%; object-fit: cover; border-radius: 16px }
 
+.rows h3 { margin: 0; padding: 12px 12px 2px; font-size: 14px; overflow-wrap: anywhere }
+.rows h3 + p:not(.row) { padding: 0 12px 4px; font-size: 12.5px }
 .rows { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--lift) transparent; margin: 0 -12px; min-height: 0 }
 .row { display: flex; align-items: center; gap: 12px; padding: 9px 12px; border-radius: 12px }
 .row:hover { background: rgb(255 255 255 / .05) }

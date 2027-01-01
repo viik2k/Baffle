@@ -3,12 +3,15 @@
 mod devices;
 mod link;
 mod mods;
+mod sets;
 #[cfg(target_os = "linux")]
 mod shortcuts;
 
+use mods::doubles::Doubles;
 use mods::import::{self, Found, Imported, Target};
 use mods::{Answers, Candidate, Item, Outcome, R, busy, ini_get};
 use serde::Serialize;
+use sets::{Set, Sets};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,14 +44,29 @@ fn game(id: &str) -> R<&'static Game> {
 // ---------------------------------------------------------------- finding things
 
 fn steam_roots(app: &AppHandle) -> Vec<PathBuf> {
-    // ponytail: the default Steam folders only. Read the registry if someone moved it on Windows.
     let home = app.path().home_dir().unwrap_or_default();
-    [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam", "snap/steam/common/.local/share/Steam"]
-        .iter()
-        .map(|p| home.join(p))
+    let linux = [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam", "snap/steam/common/.local/share/Steam"];
+    registered_steam()
+        .into_iter()
         .chain([PathBuf::from(r"C:\Program Files (x86)\Steam")])
+        .chain(linux.iter().map(|p| home.join(p)))
         .filter(|p| p.join("steamapps").is_dir())
         .collect()
+}
+
+/// Where Windows says Steam is, for when it isn't in Program Files.
+#[cfg(windows)]
+fn registered_steam() -> Vec<PathBuf> {
+    use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+    // Steam keeps the first one up to date, the installer wrote the second.
+    let user = CURRENT_USER.open(r"Software\Valve\Steam").and_then(|k| k.get_string("SteamPath"));
+    let machine = LOCAL_MACHINE.open(r"SOFTWARE\WOW6432Node\Valve\Steam").and_then(|k| k.get_string("InstallPath"));
+    // SteamPath has forward slashes, which Explorer doesn't take.
+    [user, machine].into_iter().flatten().map(|p| PathBuf::from(p.replace('/', "\\"))).collect()
+}
+#[cfg(not(windows))]
+fn registered_steam() -> Vec<PathBuf> {
+    vec![]
 }
 
 /// The value of a `"key"  "value"` line in Steam's .vdf and .acf files.
@@ -71,6 +89,11 @@ fn libraries(app: &AppHandle) -> Vec<PathBuf> {
 /// What the game's own folder is called among the picked folders.
 fn own_folder(g: &Game) -> String {
     format!("{}:game", g.id)
+}
+
+/// Where Baffle keeps its own files.
+fn store(app: &AppHandle) -> PathBuf {
+    app.path().app_data_dir().unwrap_or_default()
 }
 
 /// Where the game is installed: the folder the user picked, or Steam's.
@@ -157,6 +180,7 @@ struct Status {
     picked: bool,
     site: &'static str,
     mods: Vec<Item>,
+    sets: Sets,
 }
 
 #[tauri::command(async)]
@@ -175,6 +199,7 @@ fn status(app: AppHandle) -> Vec<Status> {
                 name: g.name,
                 installed: own.is_some(),
                 mods,
+                sets: sets::read(&sets::file(&store(&app), g.id)).unwrap_or_default(),
                 folder,
                 picked: picked.contains_key(g.id),
                 site: g.site,
@@ -190,6 +215,24 @@ fn set_enabled(app: AppHandle, game: &str, rel: &str, enable: bool) -> R<()> {
         return mods::game::set_enabled(&need_game(&app, game)?, id, enable);
     }
     mods::set_enabled(&need_mods(&app, game)?, rel, enable)
+}
+
+/// Saves a mod set under `name`, or deletes it when there are no `mods`.
+#[tauri::command(async)]
+fn save_set(app: AppHandle, game: &str, name: String, mods: Option<Set>) -> R<()> {
+    let file = sets::file(&store(&app), self::game(game)?.id);
+    sets::update(&file, |sets| match mods {
+        Some(mods) => { sets.insert(name, mods); }
+        None => { sets.remove(&name); }
+    })?;
+    Ok(())
+}
+
+/// What's there twice, and paints left behind by bikes.
+#[tauri::command(async)]
+fn doubles(app: AppHandle, game: &str) -> R<Doubles> {
+    let _lock = busy();
+    Ok(mods::doubles::find(&need_mods(&app, game)?, install_dir(&app, self::game(game)?).as_deref()))
 }
 
 /// Switches many mods at once. Returns what went wrong; the others are switched.
@@ -212,7 +255,7 @@ fn set_all(app: AppHandle, game: &str, rels: Vec<String>, enable: bool) -> R<Vec
 fn remove(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<bool> {
     let _lock = busy();
     if let Some(id) = rel.strip_prefix(mods::game::PREFIX) {
-        return mods::game::remove(&need_game(&app, game)?, id).map(|_| false);
+        return mods::game::remove(&need_game(&app, game)?, id);
     }
     mods::remove(&need_mods(&app, game)?, rel, enabled)
 }
@@ -221,6 +264,9 @@ fn remove(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<bool> {
 #[tauri::command(async)]
 fn restore(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<()> {
     let _lock = busy();
+    if let Some(id) = rel.strip_prefix(mods::game::PREFIX) {
+        return mods::game::restore(&need_game(&app, game)?, id);
+    }
     mods::restore(&need_mods(&app, game)?, rel, enabled)
 }
 
@@ -495,8 +541,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            status, set_enabled, set_all, remove, restore, install, forget_unpacked, downloads, find_imports, pick_import, import_mods, stop_import, pick_files, pick_folder, open, find_update, install_update,
-            devices::devices, devices::set_hosting, devices::set_by_hand, devices::forget, devices::find_hosts, devices::pair,
+            status, set_enabled, set_all, remove, restore, doubles, save_set, install, forget_unpacked, downloads, find_imports, pick_import, import_mods, stop_import, pick_files, pick_folder, open, find_update, install_update,
+            devices::devices, devices::set_hosting, devices::set_by_hand, devices::set_plugins, devices::forget, devices::find_hosts, devices::pair,
             devices::pair_answer, devices::sync, devices::stop_sync, devices::add_to_steam
         ])
         .build(tauri::generate_context!())

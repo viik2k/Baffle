@@ -133,6 +133,67 @@ fn replacing_a_laid_out_track_only_touches_that_track() {
 }
 
 #[test]
+fn a_track_in_another_folder_is_asked_about() {
+    let files = ["mods/tracks/PineRidge/PineRidge.map", "mods/tracks/PineRidge/PineRidge.ini", "mods/tracks/PineRidge/stale.edf"];
+    let new = ["mods/tracks/motocross/PineRidge/PineRidge.map", "mods/tracks/motocross/PineRidge/PineRidge.ini"];
+
+    let t = tree(&files);
+    let zip = archive(&t, "v2.zip", &new);
+    let before = all(&t);
+    let out = put(&t, &zip, Answers::default()).unwrap();
+    assert_eq!((out.conflicts, out.twins), (vec!["tracks/PineRidge".to_owned()], vec!["tracks/PineRidge".to_owned()]));
+    assert_eq!(all(&t), before);
+
+    // Replacing keeps it where you had it.
+    let out = put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t), ["mods/tracks/PineRidge/PineRidge.ini", "mods/tracks/PineRidge/PineRidge.map"]);
+    assert_eq!(out.installed, ["tracks/PineRidge/PineRidge.ini", "tracks/PineRidge/PineRidge.map"]);
+
+    // Or it's another track, which gets its own place.
+    let t = tree(&files);
+    let zip = archive(&t, "other.zip", &new);
+    put(&t, &zip, Answers { keep_both: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t).len(), 5);
+}
+
+#[test]
+fn a_packed_track_is_the_same_as_its_folder() {
+    let t = tree(&["mods.disabled/tracks/sx/farm.pkz"]);
+    let zip = archive(&t, "farm.zip", &["farm/farm.map", "farm/farm.ini"]);
+    assert_eq!(put(&t, &zip, Answers::default()).unwrap().twins, ["tracks/sx/farm.pkz"]);
+    put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t), ["mods/tracks/sx/farm/farm.ini", "mods/tracks/sx/farm/farm.map"]);
+    assert!(!t.0.join("mods.disabled").exists());
+
+    let t = tree(&["mods/tracks/sx/farm/farm.map", "mods/tracks/sx/farm/farm.ini"]);
+    let zip = archive(&t, "packed.zip", &["tracks/farm.pkz"]);
+    assert_eq!(put(&t, &zip, Answers::default()).unwrap().twins, ["tracks/sx/farm"]);
+    put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t), ["mods/tracks/sx/farm.pkz"]);
+}
+
+#[test]
+fn a_plugin_from_another_device_stays_in_the_game_folder() {
+    let parcel = |name: &str, files: &[&str]| game::Parcel {
+        unit: sync::Unit {
+            rel: name.into(),
+            enabled: true,
+            files: files.iter().map(|f| sync::Entry::new(f.to_string(), 1, String::new(), PathBuf::new())).collect(),
+        },
+        installed: vec![String::new(); files.len()],
+    };
+    assert!(parcel("Cam", &["plugins/Cam64.dlo", "dxgi.dll"]).check().is_ok());
+    for bad in ["../x.dll", "plugins/../../x.dll", "/x.dll", "C:/x.dll", "plugins\\x.dll", ".baffle/Other.json", ".Baffle/x", "con.dll", ""] {
+        assert!(parcel("Cam", &[bad]).check().is_err(), "{bad}");
+    }
+    for bad in ["../Cam", "a/b", ".hidden", ""] {
+        assert!(parcel(bad, &["x.dll"]).check().is_err(), "{bad}");
+    }
+    assert!(parcel("Cam", &[]).check().is_err());
+    assert!(parcel("Cam", &["a.dll", "A.dll"]).check().is_err());
+}
+
+#[test]
 fn asks_where_paints_and_locked_packages_go() {
     let t = tree(&["mods/bikes/KTM.pkz"]);
     let zip = archive(&t, "paint.zip", &["red.pnt", "preview.jpg"]);
@@ -276,6 +337,56 @@ fn a_plugin_installs_switches_off_and_goes_without_a_trace() {
     assert_eq!(game_files(&t), STOCK);
     assert!(!game.join(".baffle").exists() && !game.join("plugins/ProjGPB2").exists());
     assert_eq!(children(&t.0).iter().filter(|p| p.is_dir()).count(), 2, "nothing is left next to them");
+}
+
+/// A trash that keeps things, for as long as this is held.
+fn keep_trash() -> TempDir {
+    let can = tree(&[]);
+    wastebin::CAN.set(Some(can.0.clone()));
+    can
+}
+
+#[test]
+fn a_removed_mod_comes_back() {
+    let _can = keep_trash();
+    let t = tree(&["mods.disabled/bikes/A/x.hrc", "mods.disabled/bikes/A/paints/p.pnt"]);
+    let mods = t.0.join("mods");
+    assert!(remove(&mods, "bikes/A", false).unwrap());
+    restore(&mods, "bikes/A", false).unwrap();
+    assert_eq!(all(&t).len(), 2);
+    assert!(restore(&mods, "bikes/A", false).is_err());
+}
+
+#[test]
+fn a_removed_plugin_comes_back() {
+    let _can = keep_trash();
+    let (t, game) = with_game();
+    let read = |f: &str| fs::read_to_string(game.join(f)).unwrap();
+    let from = tree(&["Menu/ui/logo.tga", "Menu/plugins/menu64.dlo"]);
+    fs::write(from.0.join("Menu/ui.pkz"), "new menu").unwrap();
+    put_both(&t, &from.0.join("Menu"), Answers::default()).unwrap();
+    let id = game::list(&game)[0].name.clone();
+
+    for on in [true, false] {
+        game::set_enabled(&game, &id, on).unwrap();
+        let before = (game_files(&t), read("ui.pkz"));
+        assert!(game::remove(&game, &id).unwrap());
+        assert_eq!((game_files(&t), read("ui.pkz")), (STOCK.map(String::from).to_vec(), "game/ui.pkz".into()));
+        game::restore(&game, &id).unwrap();
+        assert_eq!((game_files(&t), read("ui.pkz")), before, "enabled: {on}");
+        assert_eq!(game::list(&game)[0].enabled, on);
+    }
+    // The game's own file is still safe for when it's switched off again.
+    game::set_enabled(&game, &id, true).unwrap();
+    game::set_enabled(&game, &id, false).unwrap();
+    assert_eq!(read("ui.pkz"), "game/ui.pkz");
+
+    // Installed again in the meantime: that one stays.
+    game::set_enabled(&game, &id, true).unwrap();
+    game::remove(&game, &id).unwrap();
+    put_both(&t, &from.0.join("Menu"), Answers::default()).unwrap();
+    assert!(game::restore(&game, &id).unwrap_err().contains("new"));
+    assert_eq!(read("ui.pkz"), "new menu");
 }
 
 #[test]
@@ -457,6 +568,17 @@ fn text_from_old_windows_programs() {
     fs::write(t.0.join("mods/tracks/U/U.ini"), "\u{feff}[info]\nname=Le Mans \u{e9}").unwrap();
     let names: Vec<_> = list(&t.0.join("mods")).into_iter().filter_map(|i| i.meta.title).collect();
     assert_eq!(names, ["Aut\u{f3}dromo", "Le Mans \u{e9}"]);
+}
+
+#[test]
+fn text_in_the_code_pages_of_old_windows() {
+    // Western European: curly quotes, and accents next to each other.
+    assert_eq!(text(b"The \x93Big\x94 one, cr\xe9\xe9e \x96 G\xe4\xdfchen"), "The \u{201c}Big\u{201d} one, cr\u{e9}\u{e9}e \u{2013} G\u{e4}\u{df}chen");
+    // Cyrillic: "name=<track> <yo> <number sign>"
+    assert_eq!(text(b"name=\xd2\xf0\xe0\xf1\xf1\xe0 \xb8 \xb9"), "name=\u{422}\u{440}\u{430}\u{441}\u{441}\u{430} \u{451} \u{2116}");
+    // The ends of both tables.
+    assert_eq!((windows_1251(0x80), windows_1251(0xbf), windows_1251(0xff)), ('\u{402}', '\u{457}', '\u{44f}'));
+    assert_eq!((windows_1252(0x80), windows_1252(0x9f), windows_1252(0xff)), ('\u{20ac}', '\u{178}', '\u{ff}'));
 }
 
 #[test]

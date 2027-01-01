@@ -102,7 +102,8 @@ function card(m) {
     const box = el('input', { type: 'checkbox', role: 'switch' })
     const node = el('article.mod', {},
       el('button.open', { ariaLabel: `${m.label}, details` }), picture(m),
-      el('div.text', {}, el('h3', { title: m.label }, m.label), el('p', {}, facts(m))), el('label.switch', {}, box))
+      // The heading over a paint already says what it's for.
+      el('div.text', {}, el('h3', { title: m.label }, m.label), el('p', {}, m.category === 'paints' ? size(m.size) : facts(m))), el('label.switch', {}, box))
     c = { node, sig, box }
     cards.set(key, c)
   }
@@ -126,13 +127,30 @@ function render({ entrance = false } = {}) {
     const mods = shown.filter(m => m.category === cat)
     return mods.length && el('section', {},
       view.cat === 'all' && el('h2', {}, title, el('small', {}, String(mods.length))),
-      el('div.grid' + (cat === 'tracks' ? '.tracks' : ''), {}, mods.map(card)))
+      cat === 'paints' ? paintGroups(g, mods) : grid(cat, mods))
   }).filter(Boolean)
   const focused = document.activeElement
   $('#list').replaceChildren(...(sections.length ? sections : [empty(g)]))
   if (focused.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true })
   move(before, entrance)
   chrome(g)
+}
+
+const grid = (cat, mods) => el('div.grid' + (cat === 'tracks' ? '.tracks' : ''), {}, mods.map(card))
+
+/** Paints go under the bike, helmet or rider they're for. Bikes come first. */
+function paintGroups(g, paints) {
+  // "bikes/KTM/paints/red.pnt" is for "bikes/KTM", which can also be "bikes/KTM.pkz".
+  const owner = rel => rel.split('/').slice(0, -2).join('/').toLowerCase()
+  const labels = new Map(g.mods.filter(m => m.category !== 'paints').map(m => [m.rel.replace(/\.pkz$/i, '').toLowerCase(), m.label]))
+  const groups = new Map()
+  for (const m of paints) groups.set(owner(m.rel), [...groups.get(owner(m.rel)) ?? [], m])
+  // The game's own bikes aren't in the list, so those go by their folder's name.
+  const name = ([key, [first]]) => labels.get(key) ?? (first.target ? pretty(first.target) : 'Others')
+  const isBike = ([key]) => key.startsWith('bikes/')
+  return [...groups]
+    .sort((a, b) => isBike(b) - isBike(a) || name(a).localeCompare(name(b), undefined, { numeric: true }))
+    .flatMap(group => [el('h3.owner', {}, name(group)), grid('paints', group[1])])
 }
 
 /** Cards that stay glide to their new place, new ones rise in. */
@@ -310,12 +328,81 @@ function toggleAll(on) {
     errors => ({ title: `Switched ${plural(mods.length - errors.length, 'mod')} ${word}` }))
 }
 
+// ---------------------------------------------------------------- doubles
+
+const doublesSheet = () => question(done => {
+  const g = current(), rows = el('div.rows', {}, el('p.row', {}, 'Looking'))
+  invoke('doubles', { game: g.id }).then(({ twice, orphans, unsure }) => {
+    const mods = list => list.map(e => g.mods.find(m => m.rel === e.rel && m.enabled === e.enabled)).filter(Boolean)
+    const total = list => list.reduce((n, m) => n + m.size, 0)
+    const group = (title, list, about) => [el('h3', {}, title), about && el('p', {}, about), ...list.map(m => doubleRow(g, m))]
+    const copies = twice.map(mods).filter(list => list.length > 1), paints = mods(orphans)
+    const found = [
+      ...copies.flatMap(list => group(`${list[0].label}, ${list.length} times`, list,
+        `Keeping one frees up to ${size(total(list) - Math.min(...list.map(m => m.size)))}.`)),
+      ...paints.length ? group(`Paints without their bike, ${size(total(paints))}`, paints,
+        unsure && 'Baffle can\'t read the game\'s own bikes, so some of these may be for one of those.') : [],
+    ]
+    rows.replaceChildren(...found.length ? found.filter(Boolean) : [el('p.row', {}, 'Nothing is there twice, and every paint has its bike.')])
+  }, e => { done(null); oops(e) })
+  return [
+    el('h2', {}, 'Doubles'),
+    el('p', {}, 'Two mods with the same name can still be different ones, so have a look before you remove any.'),
+    rows,
+    el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Close')),
+  ]
+})
+
+/** A mod with a button that moves it to the trash. Undo is in the row, where a notice can't be reached. */
+function doubleRow(g, m) {
+  const what = { game: g.id, rel: m.rel, enabled: m.enabled }
+  // A bike's folder takes the paints in it along.
+  const inside = g.mods.filter(p => p.rel.startsWith(m.rel + '/')).length
+  const where = [m.rel, !m.enabled && 'off', size(m.size), inside && `takes ${plural(inside, 'paint')} with it`].filter(Boolean).join(' · ')
+  const about = el('small', { title: where }, where), row = el('div.row', {}, el('span', {}, el('b', { title: m.label }, m.label), about))
+  const button = (props, ...kids) => {
+    row.querySelector('button')?.remove()
+    row.append(el('button' + (kids[0] instanceof Node ? '.icon' : ''), props, ...kids))
+  }
+  const change = async (command, then) => {
+    row.querySelector('button').disabled = true
+    try { then(await invoke(command, what)); await load(); autoSync(true) }
+    catch (e) { about.textContent = e; row.querySelector('button')?.remove() }
+  }
+  const present = () => {
+    about.textContent = where
+    button({ ariaLabel: `Move ${m.rel} to the trash`, onclick: () => change('remove', gone) }, icon('trash'))
+  }
+  const gone = undoable => {
+    about.textContent = 'In the trash'
+    if (undoable) button({ onclick: () => change('restore', present) }, 'Undo')
+    else row.querySelector('button').remove()
+  }
+  present()
+  return row
+}
+
 // ---------------------------------------------------------------- mod sets
 
-// By game: [{ name, mods: { key: on or off } }]
-const allSets = () => JSON.parse(localStorage.sets ?? '{}')
-const setsOf = id => allSets()[id] ?? []
-const keepSets = (id, sets) => localStorage.sets = JSON.stringify({ ...allSets(), [id]: sets.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })) })
+/** A game's sets, as [{ name, mods: { key: on or off } }] by name. */
+const setsOf = id => Object.entries(games.find(g => g.id === id).sets)
+  .map(([name, mods]) => ({ name, mods }))
+  .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+
+/** Saves a set, or with no `mods` deletes it. */
+async function keepSet(id, name, mods = null) {
+  await invoke('save_set', { game: id, name, mods })
+  await load()
+  autoSync(true)
+}
+
+/** Sets used to be kept by the web view, where a sync can't get at them. Moves them over once. */
+async function moveSets() {
+  for (const [game, sets] of Object.entries(JSON.parse(localStorage.sets ?? '{}'))) {
+    for (const { name, mods } of sets) await invoke('save_set', { game, name, mods })
+  }
+  delete localStorage.sets
+}
 const isOn = (g, want) => ![true, false].some(on => wrongIn(g, want, on).length)
 
 function useSet({ name, mods }) {
@@ -331,11 +418,11 @@ const setsSheet = () => question(done => {
   const input = el('input', { type: 'text', maxLength: 30, placeholder: 'Name, like Race night', ariaLabel: 'Name of the set', spellcheck: false, oninput: () => label() })
   const save = el('button', { type: 'submit' })
   const label = () => { save.textContent = setsOf(g.id).some(s => s.name === input.value.trim()) ? 'Replace' : 'Save' }
-  const form = el('form.field', { onsubmit(e) {
+  const form = el('form.field', { async onsubmit(e) {
     e.preventDefault()
     const name = input.value.trim(), mods = Object.fromEntries(whatsOn(g))
     if (!name) return input.focus()
-    try { keepSets(g.id, [...setsOf(g.id).filter(s => s.name !== name), { name, mods }]) } catch { return oops('There\'s no room to save it') }
+    try { await keepSet(g.id, name, mods) } catch (e) { return oops(e) }
     done(null)
     notice().set({ kind: 'good', title: `Saved “${name}”`, text: `Press ⋯ to switch to it. ${plural(Object.values(mods).filter(Boolean).length, 'mod')} on.` })
   } }, input, save)
@@ -345,12 +432,12 @@ const setsSheet = () => question(done => {
       return el('div.row', {},
         el('span', {}, el('b', { title: s.name }, s.name), el('small', {}, [`${on} on, ${states.length - on} off`, isOn(g, new Map(Object.entries(s.mods))) && 'On now'].filter(Boolean).join(' · '))),
         el('button', { ariaLabel: `Use ${s.name}`, onclick: () => { done(null); useSet(s) } }, 'Use'),
-        el('button.icon', { ariaLabel: `Delete ${s.name}`, onclick() {
-          keepSets(g.id, setsOf(g.id).filter(o => o.name !== s.name))
+        el('button.icon', { ariaLabel: `Delete ${s.name}`, async onclick() {
+          try { await keepSet(g.id, s.name) } catch (e) { return oops(e) }
           draw()
           input.focus()
           const job = notice()
-          job.set({ kind: 'good', slow: true, title: `Deleted “${s.name}”`, undo() { keepSets(g.id, [...setsOf(g.id).filter(o => o.name !== s.name), s]); draw(); job.close() } })
+          job.set({ kind: 'good', slow: true, title: `Deleted “${s.name}”`, undo() { keepSet(g.id, s.name, s.mods).then(() => { draw(); job.close() }, oops) } })
         } }, icon('trash')))
     }))
     label()
@@ -438,10 +525,11 @@ async function installOne({ game, path, keep }, tell) {
     if (out.ask?.kind === 'package' && run.same) { answers.package = run.same; continue }
     tell(WAITING)
     const kind = out.ask?.kind ?? 'replace'
-    const ask = { replace: () => askReplace(game.id, out.conflicts), variant: () => askVariant(out.ask), game: () => askGame(game) }[kind] ?? (() => askWhere(out.ask, game))
+    const ask = { replace: () => askReplace(game.id, out.conflicts, out.twins), variant: () => askVariant(out.ask), game: () => askGame(game) }[kind] ?? (() => askWhere(out.ask, game))
     const answer = await ask()
     if (answer == null) { invoke('forget_unpacked'); return null }
     if (kind === 'variant') answers.variants.push(answer)
+    else if (answer === 'both') answers.keep_both = true
     else if (kind !== 'game') answers[kind] = answer
   }
 }
@@ -659,15 +747,20 @@ const askLaunch = text => question(done => [
     el('button.main', { autofocus: true, onclick() { copy(text).then(() => { this.textContent = 'Copied' }, oops) } }, 'Copy')),
 ])
 
-function askReplace(id, conflicts) {
+/** `twins` are tracks with the same name in another folder, which may be different ones. */
+function askReplace(id, conflicts, twins) {
   const { mods } = games.find(g => g.id === id)
   const old = new Set(conflicts.map(c => mods.find(m => m.rel === c || c.startsWith(m.rel + '/') || m.rel.startsWith(c + '/')) ?? { label: c }))
   const one = old.size === 1
   return question(done => [
-    el('h2', {}, one ? 'You already have this one' : `You already have ${old.size} of these`),
-    el('div.rows', {}, [...old].map(m => el('div.row', {}, el('span', {}, el('b', { title: m.label }, m.label), el('small', {}, m.rel ? facts(m) : ''))))),
-    el('p', {}, `Replacing moves the old ${one ? 'version' : 'versions'} to the trash.`),
-    el('footer', {}, el('button.quiet', { onclick: () => done(null) }, `Keep the old ${one ? 'one' : 'ones'}`), el('button.main', { autofocus: true, onclick: () => done(true) }, 'Replace')),
+    el('h2', {}, !one ? `You already have ${old.size} of these` : twins.length ? 'You may have this one already' : 'You already have this one'),
+    el('div.rows', {}, [...old].map(m => el('div.row', {}, el('span', {}, el('b', { title: m.label }, m.label),
+      el('small', {}, !m.rel ? '' : twins.includes(m.rel) ? `In ${m.rel.split('/').slice(0, -1).join('/')} · ${facts(m)}` : facts(m)))))),
+    el('p', {}, [twins.length > 0 && 'A track with the same name is in another folder. It may be a different one.',
+      `Replacing moves the old ${one ? 'version' : 'versions'} to the trash.`].filter(Boolean).join(' ')),
+    el('footer', {}, el('button.quiet', { onclick: () => done(null) }, twins.length ? 'Cancel' : `Keep the old ${one ? 'one' : 'ones'}`),
+      twins.length > 0 && el('button', { onclick: () => done('both') }, 'Keep both'),
+      el('button.main', { autofocus: true, onclick: () => done(true) }, 'Replace')),
   ])
 }
 
@@ -823,6 +916,7 @@ function menu() {
     ...setsOf(g.id).slice(0, 6).map(s => item(`Use “${s.name}”`, () => useSet(s))),
     g.mods.length > 0 && item('Mod sets', setsSheet),
     item('Import mods', () => importSheet()),
+    g.folder && g.mods.length > 0 && item('Find doubles', doublesSheet),
     all(false), all(true),
     g.folder && item('Open mods folder', () => open('folder')),
     item('Change mods folder', () => pickFolder(false)),
@@ -848,7 +942,7 @@ async function loadDevices() {
   devicesOpen?.redraw()
 }
 
-let devicesOpen = null, connecting = false, trouble = ''
+let devicesOpen = null, connecting = false, trouble = '', waiting = 0
 async function devicesSheet() {
   await loadDevices().catch(oops)
   const opened = question(done => {
@@ -856,11 +950,17 @@ async function devicesSheet() {
     const act = (what, args) => invoke(what, args).catch(oops).then(loadDevices)
     const toggle = (text, checked, change) => el('label.state', {}, text, el('span.switch', {}, el('input', { type: 'checkbox', role: 'switch', checked, onchange() { change(this.checked) } })))
     const shut = el('button.quiet', { onclick: () => done(null) }, 'Close')
+    const plugins = () => [
+      toggle('Sync plugins too', me.plugins, on => act('set_plugins', { on }).then(() => on && autoSync(true))),
+      el('p', {}, 'Plugins and other mods in the game\'s folder run with the game. Turn this on on both devices, and only for one you trust. The device that connects asks before it copies or deletes any.'),
+    ]
     const parts = () => me.host ? [
       el('h2', {}, `Syncs with ${me.host.name}`),
       el('p', {}, syncing ? 'Syncing now.' : trouble || (localStorage.synced ? `Last synced ${new Date(+localStorage.synced).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.` : 'Not synced yet.')),
+      me.plugins && waiting > 0 && el('p', {}, el('b', {}, `${plural(waiting, 'plugin')} waiting for your yes. Press Sync now.`)),
       toggle('Sync by itself', !me.by_hand, on => act('set_by_hand', { on: !on }).then(() => autoSync())),
       el('p', {}, `It does while Baffle is open on both. A mod you delete here is deleted there too, and the other way round. Switching mods on and off stays separate.`),
+      ...plugins(),
       el('footer', {},
         el('button.quiet', { onclick: () => act('forget', { key: me.host.key }).then(look) }, 'Disconnect'), shut,
         el('button.main', { autofocus: true, disabled: syncing, onclick: () => { done(null); sync() } }, 'Sync now')),
@@ -872,6 +972,7 @@ async function devicesSheet() {
         el('p', {}, 'Now open this window on the other device and choose ', el('b', {}, me.name), '.', ...me.address ? [' If it isn\'t in the list, enter the address ', el('b', {}, me.address), '.'] : []),
         me.clients.length && el('div.rows', {}, me.clients.map(c => el('div.row', {}, el('span', {}, el('b', {}, c.name), el('small', {}, 'Can sync with this host')),
           el('button', { onclick: () => act('forget', { key: c.key }) }, 'Forget')))),
+        ...plugins(),
       ] : [el('h3', {}, 'Or connect to a host'), rows, address],
       el('footer', {}, shut),
     ].filter(Boolean)
@@ -946,7 +1047,8 @@ function endPair() {
 function tally(games, host) {
   const n = key => games.reduce((sum, g) => sum + g[key].length, 0)
   const got = n('got'), sent = n('sent'), gone = n('removed_here') + n('removed_there')
-  return [got && `${plural(got, 'mod')} to this ${here()}`, sent && `${got ? sent : plural(sent, 'mod')} to ${host}`, gone && `${gone} deleted`].filter(Boolean).join(', ')
+  const sets = games.some(g => g.sets) && 'mod sets updated'
+  return [got && `${plural(got, 'mod')} to this ${here()}`, sent && `${got ? sent : plural(sent, 'mod')} to ${host}`, gone && `${gone} deleted`, sets].filter(Boolean).join(', ')
 }
 
 let syncing = false, synced = 0
@@ -964,10 +1066,10 @@ async function sync(quiet = false) {
     const done = p.total ? p.done / p.total : null
     job.set({ kind: 'busy', icon: 'sync', title: p.checking ? `Comparing with ${host}` : `Syncing with ${host}`, text: p.name || gameName(p.game), share: done != null && `${Math.floor(done * 100)}%`, done, stop })
   }
-  const go = sure => {
+  const go = (sure, approved = []) => {
     const progress = new window.__TAURI__.core.Channel()
     progress.onmessage = tell
-    return invoke('sync', { sure, progress })
+    return invoke('sync', { sure, approved, progress })
   }
   try {
     if (!quiet) tell({ checking: true, name: 'Looking for it in your network' })
@@ -979,13 +1081,31 @@ async function sync(quiet = false) {
       if (!await askSync(out.games, host)) return
       out = await go(true)
     }
+    // Plugins are only copied after a yes, and by itself it doesn't ask.
+    let left = out.games.flatMap(g => g.plugins)
+    if (left.length && !quiet) {
+      job?.close()
+      job = null
+      const approved = await askPlugins(out.games, host)
+      if (approved?.length) {
+        out = together(out, await go(true, approved))
+        left = out.games.flatMap(g => g.plugins)
+      }
+    } else if (left.length) tellWaiting(left)
+    else delete localStorage.waiting
+    waiting = left.length
     over = true
     synced = localStorage.synced = Date.now()
     const text = tally(out.games, host), errors = out.games.flatMap(g => g.errors), notes = out.games.flatMap(g => g.notes)
-    const skipped = quiet ? [] : out.skipped.map(id => `${gameName(id)} has a mods folder on only one of the two. Start it once on the other.`)
+    const skipped = quiet ? [] : [
+      ...out.skipped.map(id => `${gameName(id)} has a mods folder on only one of the two. Start it once on the other.`),
+      ...new Set(out.games.map(g => g.plugins_off).filter(Boolean)),
+      ...left.length ? [`${plural(left.length, 'plugin')} not synced`] : [],
+    ]
     if (text) await load()
-    if (text || !quiet) (job ??= notice()).set({ kind: 'good', icon: 'sync', title: text ? `Synced with ${host}` : `Already the same as ${host}`, text: [text, ...skipped, ...notes].filter(Boolean).join('\n') })
+    if (text || !quiet) (job ??= notice()).set({ kind: 'good', icon: 'sync', title: text || left.length ? `Synced with ${host}` : `Already the same as ${host}`, text: [text, ...skipped, ...notes].filter(Boolean).join('\n') })
     else job?.close()
+    if (out.launch) askLaunch(out.launch)
     if (errors.length) notice().set({ kind: 'bad', title: `${plural(errors.length, 'mod')} didn't sync`, text: errors.join('\n') })
   } catch (e) {
     over = true
@@ -1007,6 +1127,40 @@ function askSync(reports, host) {
     el('div.rows', {}, reports.map(r => el('div.row', {}, el('span', {}, el('b', {}, games.find(g => g.id === r.game).name), el('small', {}, [tally([r], host) || 'Already the same', r.bytes && size(r.bytes)].filter(Boolean).join(' · ')))))),
     el('p', {}, `Where both have a different version of a mod, the one on ${host} is kept and the other goes to the trash.`),
     el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Not now'), el('button.main', { autofocus: true, onclick: () => done(true) }, 'Sync')),
+  ])
+}
+
+/** What two passes of one sync did, together. */
+function together(first, then) {
+  const games = then.games.map(g => {
+    const was = first.games.find(f => f.game === g.game)
+    const all = ['got', 'sent', 'removed_here', 'removed_there'].map(k => [k, [...was?.[k] ?? [], ...g[k]]])
+    // What went wrong the first time usually goes wrong again.
+    const once = ['notes', 'errors'].map(k => [k, [...new Set([...was?.[k] ?? [], ...g[k]])]])
+    return { ...g, ...Object.fromEntries([...all, ...once]), sets: g.sets || was?.sets }
+  })
+  return { ...then, games, launch: then.launch ?? first.launch }
+}
+
+/** Says once that plugins are waiting, not every time it looks. */
+function tellWaiting(plugins) {
+  const ids = plugins.map(p => p.id).sort().join()
+  if (localStorage.waiting === ids) return
+  localStorage.waiting = ids
+  notice().set({ kind: 'good', slow: true, icon: 'plugins', title: `${plural(plugins.length, 'plugin')} to sync`, text: 'Press ⇄, then Sync now, to see them.' })
+}
+
+function askPlugins(reports, host) {
+  const does = { get: `Copy to this ${here()}`, send: `Copy to ${host}`, drophere: `Delete here, as on ${host}`, dropthere: `Delete on ${host}, as here` }
+  const picked = new Set(reports.flatMap(r => r.plugins.map(p => p.id)))
+  const rows = reports.flatMap(r => r.plugins.map(p => el('label.row', {},
+    el('input', { type: 'checkbox', checked: true, onchange() { this.checked ? picked.add(p.id) : picked.delete(p.id) } }),
+    el('span', {}, el('b', { title: p.name }, p.name), el('small', {}, [games.find(g => g.id === r.game).name, does[p.step], size(p.size)].join(' · '))))))
+  return question(done => [
+    el('h2', {}, 'Sync plugins?'),
+    el('div.rows', {}, rows),
+    el('p', {}, 'Plugins are programs that run with the game. Tick only what you know the source of.'),
+    el('footer', {}, el('button.quiet', { autofocus: true, onclick: () => done(null) }, 'Not now'), el('button.main', { onclick: () => done([...picked]) }, 'Sync ticked')),
   ])
 }
 
@@ -1169,8 +1323,9 @@ on('devices', () => {
 })
 on('served', async s => {
   await load()
-  const n = [s.got.length && `${plural(s.got.length, 'mod')} came in`, s.sent.length && `${plural(s.sent.length, 'mod')} went out`, s.removed.length && `${s.removed.length} deleted`]
+  const n = [s.got.length && `${plural(s.got.length, 'mod')} came in`, s.sent.length && `${plural(s.sent.length, 'mod')} went out`, s.removed.length && `${s.removed.length} deleted`, s.sets && 'mod sets updated']
   notice().set({ kind: 'good', icon: 'sync', title: `${s.who} synced`, text: [n.filter(Boolean).join(', '), ...s.notes].join('\n') })
+  if (s.launch) askLaunch(s.launch)
 })
 
 window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
@@ -1181,6 +1336,7 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
 
 $('#notices').showPopover()
 await loadDevices().catch(console.warn)
+await moveSets().catch(oops)
 await load().catch(e => oops(e))
 $('#games').append(...games.map(g => el('button', { 'data-id': g.id, onclick: () => show(g.id) }, g.name)))
 $('#art').append(...games.map((g, i) => el('img', { alt: '', 'data-game': g.id, style: `--from: ${i ? 5 : -5}%`, onerror() { this.remove() }, src: convertFileSrc(`hero/${g.id}`, 'art') })))

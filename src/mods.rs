@@ -16,6 +16,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use zip::ZipArchive;
 
 mod detect;
+pub mod doubles;
 pub mod game;
 pub mod import;
 pub mod sync;
@@ -265,11 +266,37 @@ pub fn thumbnail(mods: &Path, rel: &str, enabled: bool) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-/// The text of an .ini. Older Windows programs save accents as one byte, which isn't UTF-8.
-// ponytail: Latin-1, so curly quotes and Cyrillic come out wrong. A code page table if someone needs them.
+/// The text of an .ini. Older Windows programs save it one byte to a letter, in the code page of
+/// that PC: Cyrillic (1251) or Western European (1252). The file doesn't say which.
 pub fn text(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| bytes.iter().map(|b| *b as char).collect())
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_owned();
+    }
+    // From 0xC0 up are accented letters in one and the alphabet in the other. Accents hardly ever
+    // come three in a row, Cyrillic words nearly always do.
+    let cyrillic = bytes.windows(3).any(|w| w.iter().all(|b| *b >= 0xc0));
+    bytes.iter().map(|&b| if cyrillic { windows_1251(b) } else { windows_1252(b) }).collect()
+}
+
+fn windows_1251(byte: u8) -> char {
+    // 0x80 to 0xBF
+    const SYMBOLS: &str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\u{98}™љ›њќћџ\u{a0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{ad}®Ї°±Ііґµ¶·ё№є»јЅѕї";
+    match byte {
+        0x00..0x80 => byte as char,
+        0x80..0xc0 => SYMBOLS.chars().nth(usize::from(byte - 0x80)).unwrap_or(char::REPLACEMENT_CHARACTER),
+        // А to я, in order.
+        0xc0.. => char::from_u32(0x410 + u32::from(byte - 0xc0)).unwrap_or(char::REPLACEMENT_CHARACTER),
+    }
+}
+
+/// Latin-1, except for the quotes, dashes and such that Windows put between 0x80 and 0x9F.
+fn windows_1252(byte: u8) -> char {
+    const SYMBOLS: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    match byte {
+        0x80..0xa0 => SYMBOLS.chars().nth(usize::from(byte - 0x80)).unwrap_or(char::REPLACEMENT_CHARACTER),
+        _ => byte as char,
+    }
 }
 
 pub fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
@@ -355,40 +382,96 @@ pub fn set_all<'a>(mods: &Path, rels: impl Iterator<Item = &'a str>, enable: boo
 }
 
 /// What went to the trash since the start, by where it was.
-static TRASHED: Mutex<BTreeMap<PathBuf, trash::TrashItem>> = Mutex::new(BTreeMap::new());
+static TRASHED: Mutex<BTreeMap<PathBuf, wastebin::Item>> = Mutex::new(BTreeMap::new());
+
+fn trashed() -> MutexGuard<'static, BTreeMap<PathBuf, wastebin::Item>> {
+    TRASHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends `path` to the trash. Returns whether `bring_back` can get it out again.
+fn discard(path: &Path) -> Result<bool, trash::Error> {
+    let item = wastebin::put(path)?;
+    let known = item.is_some();
+    let mut trashed = trashed();
+    trashed.remove(path);
+    trashed.extend(item.map(|item| (path.to_path_buf(), item)));
+    Ok(known)
+}
+
+/// Puts what `discard` sent away back where it was. None if it doesn't know about it.
+fn bring_back(path: &Path) -> Option<R<()>> {
+    let item = trashed().remove(path)?;
+    let put = || {
+        fs::create_dir_all(path.parent().unwrap_or(path)).map_err(|e| e.to_string())?;
+        wastebin::take(item).map_err(|e| format!("Couldn't bring it back: {e}"))
+    };
+    Some(put())
+}
 
 /// Returns whether `restore` can bring it back.
 pub fn remove(mods: &Path, rel: &str, enabled: bool) -> R<bool> {
     let path = locate(mods, rel, enabled)?;
-    let listed = || if cfg!(test) { None } else { trash::os_limited::list().ok() };
-    let before: Option<BTreeSet<_>> = listed().map(|l| l.into_iter().map(|i| i.id).collect());
-    to_trash(&path).map_err(|e| format!("Couldn't move it to the trash: {e}"))?;
-    // Not by its name or time: systems disagree on those.
-    let mut new: Vec<_> = before.zip(listed()).map(|(b, l)| l.into_iter().filter(|i| !b.contains(&i.id)).collect()).unwrap_or_default();
-    let mut trashed = TRASHED.lock().unwrap_or_else(PoisonError::into_inner);
-    trashed.remove(&path);
-    if new.len() == 1 { trashed.insert(path, new.remove(0)); return Ok(true) }
-    Ok(false)
+    discard(&path).map_err(|e| format!("Couldn't move it to the trash: {e}"))
 }
 
 /// Brings back what `remove` put in the trash.
 pub fn restore(mods: &Path, rel: &str, enabled: bool) -> R<()> {
     let path = root(mods, enabled).join(rel);
-    let gone = || format!("{rel} is no longer in the trash");
     if path.symlink_metadata().is_ok() {
         return Err(format!("There's a new {rel} now, so the old one stays in the trash"));
     }
-    let item = TRASHED.lock().unwrap_or_else(PoisonError::into_inner).remove(&path).ok_or_else(gone)?;
-    fs::create_dir_all(path.parent().unwrap_or(&path)).map_err(|e| e.to_string())?;
-    trash::os_limited::restore_all([item]).map_err(|e| format!("Couldn't bring it back: {e}"))
+    bring_back(&path).unwrap_or_else(|| Err(format!("{rel} is no longer in the trash")))
 }
 
-fn to_trash(path: &Path) -> Result<(), trash::Error> {
-    if cfg!(test) {
-        let _ = fs::remove_dir_all(path).or_else(|_| fs::remove_file(path));
-        return Ok(());
+/// The system's trash.
+#[cfg(not(test))]
+mod wastebin {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    pub type Item = trash::TrashItem;
+
+    /// Returns what it is in the trash now, when that can be told.
+    pub fn put(path: &Path) -> Result<Option<Item>, trash::Error> {
+        let listed = || trash::os_limited::list().ok();
+        let before: Option<BTreeSet<_>> = listed().map(|l| l.into_iter().map(|i| i.id).collect());
+        trash::delete(path)?;
+        // Not by its name or time: systems disagree on those.
+        let mut new: Vec<_> = before.zip(listed()).map(|(b, l)| l.into_iter().filter(|i| !b.contains(&i.id)).collect()).unwrap_or_default();
+        Ok((new.len() == 1).then(|| new.remove(0)))
     }
-    trash::delete(path)
+
+    pub fn take(item: Item) -> Result<(), trash::Error> {
+        trash::os_limited::restore_all([item])
+    }
+}
+
+/// Tests leave your trash alone. What they remove is gone, unless they set a folder to keep it in.
+#[cfg(test)]
+mod wastebin {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    thread_local!(pub static CAN: RefCell<Option<PathBuf>> = const { RefCell::new(None) });
+    /// Where it is now, and where it was.
+    pub type Item = (PathBuf, PathBuf);
+
+    pub fn put(path: &Path) -> Result<Option<Item>, trash::Error> {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let Some(can) = CAN.with_borrow(Clone::clone) else {
+            let _ = fs::remove_dir_all(path).or_else(|_| fs::remove_file(path));
+            return Ok(None);
+        };
+        let to = can.join(N.fetch_add(1, Ordering::Relaxed).to_string());
+        fs::rename(path, &to).unwrap();
+        Ok(Some((to, path.to_path_buf())))
+    }
+
+    pub fn take((from, to): Item) -> Result<(), std::io::Error> {
+        fs::rename(from, to)
+    }
 }
 
 // ---------------------------------------------------------------- installing
@@ -400,6 +483,9 @@ pub struct Outcome {
     pub installed: Vec<String>,
     /// Already there. Nothing was changed; install again with `replace`.
     pub conflicts: Vec<String>,
+    /// Those of the conflicts that are a track of the same name in another folder. It may be a
+    /// different track: install again with `replace`, or `keep_both` to leave it be.
+    pub twins: Vec<String>,
     /// The files don't say where they go. Nothing was changed; install again with an answer.
     pub ask: Option<Ask>,
     pub note: Option<String>,
@@ -425,6 +511,7 @@ pub struct Answers {
     pub place: Option<String>,
     pub variants: Vec<String>,
     pub replace: bool,
+    pub keep_both: bool,
 }
 
 /// What was unpacked for a question, so the answer doesn't have to unpack it again.
@@ -542,6 +629,14 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
         let files = plan.game.iter().map(|(f, _)| file_name(f)).collect();
         return later(up, Outcome { ask: Some(Ask { kind: "game", files, options: vec![], skip: false }), ..Default::default() });
     }
+    let twins = if answers.keep_both { vec![] } else { twin_tracks(mods, &plan) };
+
+    // Replacing puts the new one where the old one was, so it stays sorted the way you had it.
+    if answers.replace {
+        for twin in &twins {
+            plan.move_track(&twin.new, &twin.new_home());
+        }
+    }
     for (_, to) in &mut plan.files {
         *to = resolve(mods, to).strip_prefix(mods).map(Path::to_path_buf).unwrap_or(to.clone());
     }
@@ -553,6 +648,12 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
     let mut conflicts = BTreeSet::new();
     let bikes = whole_bikes(&plan.files);
     let mut emptied = vec![];
+    // Every copy of a twin goes, also one that isn't where the new one will be.
+    for old_track in twins.iter().flat_map(|t| &t.old) {
+        conflicts.insert(slashes(&old_track.rel));
+        old.extend(files_under(&old_track.path).into_iter().map(|f| (key(&f), f)));
+        emptied.push(old_track.path.clone());
+    }
     for enabled in [true, false] {
         let base = self::root(mods, enabled);
         // The same mod can come as Foo.pkz and as a folder Foo, and a new version of a bike must not
@@ -598,7 +699,8 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
         conflicts.extend(game::conflicts(stock, name, &plan.game));
     }
     if !conflicts.is_empty() && !answers.replace {
-        return later(up, Outcome { conflicts: conflicts.into_iter().collect(), ..Default::default() });
+        let twins = twins.iter().flat_map(|t| &t.old).map(|t| slashes(&t.rel)).collect();
+        return later(up, Outcome { conflicts: conflicts.into_iter().collect(), twins, ..Default::default() });
     }
 
     let old = old.into_values().collect();
@@ -632,6 +734,67 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
         notes.push(format!("Left out {first}{}, which the game doesn't use", if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) }));
     }
     Ok(Outcome { installed, note: (!notes.is_empty()).then(|| notes.join("\n")), launch, ..Default::default() })
+}
+
+/// A track that is installed already, in another folder than the new one would go to.
+struct Twin {
+    /// Where the new one would go, below the mods folder: a folder, or a .pkz.
+    new: PathBuf,
+    old: Vec<Installed>,
+}
+struct Installed {
+    rel: PathBuf,
+    path: PathBuf,
+}
+
+impl Twin {
+    /// Beside the old one, which can be a folder where the new one is a .pkz, or the other way.
+    fn new_home(&self) -> PathBuf {
+        self.old[0].rel.with_file_name(self.new.file_name().unwrap_or_default())
+    }
+}
+
+/// The tracks in the plan that you have in another folder. Without one of that name where it would
+/// go, installing would add it a second time.
+fn twin_tracks(mods: &Path, plan: &detect::Plan) -> Vec<Twin> {
+    let track = |p: &Path| p.iter().next().and_then(category) == Some("tracks");
+    let packed = plan.files.iter().map(|(_, to)| to).filter(|to| track(to) && has_ext(to, "pkz"));
+    let new: Vec<_> = plan.tracks.iter().filter(|t| track(t)).chain(packed).collect();
+    if new.is_empty() {
+        return vec![];
+    }
+    let mut have = vec![];
+    for enabled in [true, false] {
+        let base = root(mods, enabled);
+        for path in tracks_in(&resolve(&base, Path::new("tracks")), 0) {
+            let rel = path.strip_prefix(&base).unwrap_or(&path).to_path_buf();
+            have.push(Installed { rel, path });
+        }
+    }
+    let name = |p: &Path| if has_ext(p, "pkz") { stem(p).to_lowercase() } else { file_name(p).to_lowercase() };
+    let folder = |p: &Path| p.parent().map(|d| slashes(d).to_lowercase());
+    new.into_iter().filter_map(|new| {
+        let (same, other): (Vec<_>, Vec<_>) = have.iter().filter(|h| name(&h.rel) == name(new)).partition(|h| folder(&h.rel) == folder(new));
+        // With one in the same place, that one is being replaced, and the others are left alone.
+        if !same.is_empty() || other.is_empty() {
+            return None;
+        }
+        let old = other.into_iter().map(|h| Installed { rel: h.rel.clone(), path: h.path.clone() }).collect();
+        Some(Twin { new: new.clone(), old })
+    }).collect()
+}
+
+/// Every track below `dir`, however they're sorted into folders.
+fn tracks_in(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    children(dir).into_iter().flat_map(|p| {
+        if p.is_dir() && !is_mod_dir(&p, "tracks") {
+            if depth < 5 { tracks_in(&p, depth + 1) } else { vec![] }
+        } else if p.is_dir() || has_ext(&p, "pkz") {
+            vec![p]
+        } else {
+            vec![]
+        }
+    }).collect()
 }
 
 /// Folders in the plan with a complete bike in them. A package can also hold a few files to put over
@@ -676,7 +839,7 @@ fn finish(moves: &[(PathBuf, PathBuf)], bins: Vec<PathBuf>) -> R<Option<String>>
         bins.iter().for_each(|b| remove_empty(b));
         return Err(e);
     }
-    let kept: Vec<_> = bins.iter().filter(|b| b.exists() && to_trash(b).is_err()).map(|b| b.display().to_string()).collect();
+    let kept: Vec<_> = bins.iter().filter(|b| b.exists() && wastebin::put(b).is_err()).map(|b| b.display().to_string()).collect();
     Ok((!kept.is_empty()).then(|| format!("The old version is in {}", kept.join(" and "))))
 }
 

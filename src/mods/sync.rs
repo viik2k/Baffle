@@ -32,6 +32,12 @@ pub struct Entry {
     modified: u64,
 }
 
+impl Entry {
+    pub fn new(rel: String, size: u64, hash: String, path: PathBuf) -> Entry {
+        Entry { rel, size, hash, path, modified: 0 }
+    }
+}
+
 impl Unit {
     pub fn size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
@@ -40,7 +46,7 @@ impl Unit {
         stem_if_file(&self.rel)
     }
     /// The same on both devices when the contents are, wherever they're switched on or off.
-    fn digest(&self) -> String {
+    pub fn digest(&self) -> String {
         let mut lines: Vec<_> = self.files.iter().map(|f| format!("{}\n{}\n", f.rel.to_lowercase(), f.hash)).collect();
         lines.sort();
         hex(&Sha256::digest(lines.concat()))
@@ -73,15 +79,18 @@ pub fn hex(bytes: &[u8]) -> String {
 /// A path below the mods folder that is safe to write, and that exists on Windows and Linux alike.
 fn portable(rel: &str) -> bool {
     let parts: Vec<_> = rel.split('/').collect();
-    let device = |p: &str| {
-        let name = p.split('.').next().unwrap_or(p).trim_end().to_ascii_lowercase();
-        matches!(name.as_str(), "con" | "prn" | "aux" | "nul")
-            || (name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) && name.ends_with(|c: char| c.is_ascii_digit()))
+    parts.len() >= 2 && category(OsStr::new(parts[0])).is_some() && parts.iter().all(|p| portable_name(p))
+}
+
+/// One part of such a path: a file or folder name, which can't lead anywhere else.
+pub fn portable_name(name: &str) -> bool {
+    let device = || {
+        let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_lowercase();
+        matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+            || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.ends_with(|c: char| c.is_ascii_digit()))
     };
-    parts.len() >= 2 && category(OsStr::new(parts[0])).is_some() && parts.iter().all(|p| {
-        !p.is_empty() && !p.ends_with(['.', ' ']) && !device(p)
-            && !p.contains(|c: char| c.is_control() || r#"<>:"|?*\"#.contains(c))
-    })
+    !name.is_empty() && !name.ends_with(['.', ' ']) && !device()
+        && !name.contains(|c: char| c.is_control() || r#"<>:"/|?*\"#.contains(c))
 }
 
 // ---------------------------------------------------------------- what is here
@@ -135,6 +144,17 @@ fn walk(base: &Path, dir: &Path, cat: &'static str, depth: usize, unit: Option<&
         }
     }
     Ok(())
+}
+
+/// SHA-256 of a file, in hex.
+pub fn hash_file(path: &Path) -> std::io::Result<String> {
+    let (mut file, mut sha, mut buf) = (File::open(path)?, Sha256::new(), vec![0; 1 << 16]);
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(hex(&sha.finalize())),
+            n => sha.update(&buf[..n]),
+        }
+    }
 }
 
 /// Size and time of the last change, in nanoseconds since 1970.
