@@ -102,7 +102,8 @@ function card(m) {
     const box = el('input', { type: 'checkbox', role: 'switch' })
     const node = el('article.mod', {},
       el('button.open', { ariaLabel: `${m.label}, details` }), picture(m),
-      el('div.text', {}, el('h3', { title: m.label }, m.label), el('p', {}, facts(m))), el('label.switch', {}, box))
+      // The heading over a paint already says what it's for.
+      el('div.text', {}, el('h3', { title: m.label }, m.label), el('p', {}, m.category === 'paints' ? size(m.size) : facts(m))), el('label.switch', {}, box))
     c = { node, sig, box }
     cards.set(key, c)
   }
@@ -126,13 +127,30 @@ function render({ entrance = false } = {}) {
     const mods = shown.filter(m => m.category === cat)
     return mods.length && el('section', {},
       view.cat === 'all' && el('h2', {}, title, el('small', {}, String(mods.length))),
-      el('div.grid' + (cat === 'tracks' ? '.tracks' : ''), {}, mods.map(card)))
+      cat === 'paints' ? paintGroups(g, mods) : grid(cat, mods))
   }).filter(Boolean)
   const focused = document.activeElement
   $('#list').replaceChildren(...(sections.length ? sections : [empty(g)]))
   if (focused.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true })
   move(before, entrance)
   chrome(g)
+}
+
+const grid = (cat, mods) => el('div.grid' + (cat === 'tracks' ? '.tracks' : ''), {}, mods.map(card))
+
+/** Paints go under the bike, helmet or rider they're for. Bikes come first. */
+function paintGroups(g, paints) {
+  // "bikes/KTM/paints/red.pnt" is for "bikes/KTM", which can also be "bikes/KTM.pkz".
+  const owner = rel => rel.split('/').slice(0, -2).join('/').toLowerCase()
+  const labels = new Map(g.mods.filter(m => m.category !== 'paints').map(m => [m.rel.replace(/\.pkz$/i, '').toLowerCase(), m.label]))
+  const groups = new Map()
+  for (const m of paints) groups.set(owner(m.rel), [...groups.get(owner(m.rel)) ?? [], m])
+  // The game's own bikes aren't in the list, so those go by their folder's name.
+  const name = ([key, [first]]) => labels.get(key) ?? (first.target ? pretty(first.target) : 'Others')
+  const isBike = ([key]) => key.startsWith('bikes/')
+  return [...groups]
+    .sort((a, b) => isBike(b) - isBike(a) || name(a).localeCompare(name(b), undefined, { numeric: true }))
+    .flatMap(group => [el('h3.owner', {}, name(group)), grid('paints', group[1])])
 }
 
 /** Cards that stay glide to their new place, new ones rise in. */

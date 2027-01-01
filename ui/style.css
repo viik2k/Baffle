@@ -104,6 +104,8 @@ input[type=search], input[type=text] { flex: 1; min-width: 0; border: 0; outline
 #list section { margin-bottom: 30px }
 #list h2 { display: flex; gap: 8px; align-items: baseline; margin-bottom: 12px; font-size: 16px }
 #list h2 small { color: var(--dim); font-weight: 400; font-size: 13px }
+#list .owner { margin: 16px 0 8px; color: var(--dim); font-size: 13px; font-weight: 600 }
+#list h2 + .owner, #list section > .owner:first-child { margin-top: 0 }
 .grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)) }
 .grid.tracks { grid-template-columns: repeat(auto-fill, minmax(268px, 1fr)); gap: 14px }
 
