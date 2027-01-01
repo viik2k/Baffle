@@ -390,7 +390,8 @@ pub fn restore(stock: &Path, id: &str) -> R<()> {
         bring_back(&removal.bin).unwrap_or_else(|| Err(format!("{id} is no longer in the trash")))?;
     }
     let back: Moves = removal.moves.iter().rev().map(|(from, to)| (to.clone(), from.clone())).collect();
-    commit(&back)?;
+    // Nothing moved if this fails, so what was taken out goes to the trash again, not left lying here.
+    commit(&back).inspect_err(|_| { let _ = discard(&removal.bin); })?;
     remove_empty(&removal.bin);
     Ok(())
 }
