@@ -328,6 +328,60 @@ function toggleAll(on) {
     errors => ({ title: `Switched ${plural(mods.length - errors.length, 'mod')} ${word}` }))
 }
 
+// ---------------------------------------------------------------- doubles
+
+const doublesSheet = () => question(done => {
+  const g = current(), rows = el('div.rows', {}, el('p.row', {}, 'Looking'))
+  invoke('doubles', { game: g.id }).then(({ twice, orphans, unsure }) => {
+    const mods = list => list.map(e => g.mods.find(m => m.rel === e.rel && m.enabled === e.enabled)).filter(Boolean)
+    const total = list => list.reduce((n, m) => n + m.size, 0)
+    const group = (title, list, about) => [el('h3', {}, title), about && el('p', {}, about), ...list.map(m => doubleRow(g, m))]
+    const copies = twice.map(mods).filter(list => list.length > 1), paints = mods(orphans)
+    const found = [
+      ...copies.flatMap(list => group(`${list[0].label}, ${list.length} times`, list,
+        `Keeping one frees up to ${size(total(list) - Math.min(...list.map(m => m.size)))}.`)),
+      ...paints.length ? group(`Paints without their bike, ${size(total(paints))}`, paints,
+        unsure && 'Baffle can\'t read the game\'s own bikes, so some of these may be for one of those.') : [],
+    ]
+    rows.replaceChildren(...found.length ? found.filter(Boolean) : [el('p.row', {}, 'Nothing is there twice, and every paint has its bike.')])
+  }, e => { done(null); oops(e) })
+  return [
+    el('h2', {}, 'Doubles'),
+    el('p', {}, 'Two mods with the same name can still be different ones, so have a look before you remove any.'),
+    rows,
+    el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Close')),
+  ]
+})
+
+/** A mod with a button that moves it to the trash. Undo is in the row, where a notice can't be reached. */
+function doubleRow(g, m) {
+  const what = { game: g.id, rel: m.rel, enabled: m.enabled }
+  // A bike's folder takes the paints in it along.
+  const inside = g.mods.filter(p => p.rel.startsWith(m.rel + '/')).length
+  const where = [m.rel, !m.enabled && 'off', size(m.size), inside && `takes ${plural(inside, 'paint')} with it`].filter(Boolean).join(' · ')
+  const about = el('small', { title: where }, where), row = el('div.row', {}, el('span', {}, el('b', { title: m.label }, m.label), about))
+  const button = (props, ...kids) => {
+    row.querySelector('button')?.remove()
+    row.append(el('button' + (kids[0] instanceof Node ? '.icon' : ''), props, ...kids))
+  }
+  const change = async (command, then) => {
+    row.querySelector('button').disabled = true
+    try { then(await invoke(command, what)); await load(); autoSync(true) }
+    catch (e) { about.textContent = e; row.querySelector('button')?.remove() }
+  }
+  const present = () => {
+    about.textContent = where
+    button({ ariaLabel: `Move ${m.rel} to the trash`, onclick: () => change('remove', gone) }, icon('trash'))
+  }
+  const gone = undoable => {
+    about.textContent = 'In the trash'
+    if (undoable) button({ onclick: () => change('restore', present) }, 'Undo')
+    else row.querySelector('button').remove()
+  }
+  present()
+  return row
+}
+
 // ---------------------------------------------------------------- mod sets
 
 // By game: [{ name, mods: { key: on or off } }]
@@ -847,6 +901,7 @@ function menu() {
     ...setsOf(g.id).slice(0, 6).map(s => item(`Use “${s.name}”`, () => useSet(s))),
     g.mods.length > 0 && item('Mod sets', setsSheet),
     item('Import mods', () => importSheet()),
+    g.folder && g.mods.length > 0 && item('Find doubles', doublesSheet),
     all(false), all(true),
     g.folder && item('Open mods folder', () => open('folder')),
     item('Change mods folder', () => pickFolder(false)),

@@ -11,6 +11,7 @@ Mod manager for GP Bikes and MX Bikes, on Linux (Steam/Proton), Steam Deck and W
 - **Switch mods off** without deleting them. Their files move to `mods.disabled`, next to `mods`, which the game doesn't read. Plugins and other mods in the game's own folder can be switched off too, and the game's own files they replaced come back.
 - **Switch many at once.** Filter or search, then press ⋯ and switch off everything in the list. Undo puts each mod back how it was.
 - **Mod sets.** Save what's on as "Race night" or "MX practice", then switch between them from the ⋯ menu. Mods you add later stay how they are.
+- **Find doubles.** In the ⋯ menu: mods that are there twice, and paints for bikes you've removed, with the space they use.
 - **Undo is the trash.** Replaced and removed mods go there, and the message after removing one has an Undo button.
 - **Syncs with your other device.** Install a mod on the PC and it's on the Steam Deck too, straight over your own network.
 - **Updates itself.** When there's a new release, a button shows up in the title bar.
@@ -92,6 +93,7 @@ Needs Rust and `bsdtar`. On Linux also the WebKitGTK 4.1 development package. A 
 - `src/mods.rs`: finds, installs, moves and removes mods. No UI code.
 - `src/mods/detect.rs`: works out what's in an archive and where it goes.
 - `src/mods/game.rs`: plugins and other mods in the game's own folder.
+- `src/mods/doubles.rs`: finds what's there twice.
 - `src/main.rs`: finds the games, updates, and the commands the UI calls.
 - `src/mods/import.rs`: finds mods in other places and brings them in.
 - `src/mods/sync.rs`: compares the mods of two devices and puts what arrives in place.

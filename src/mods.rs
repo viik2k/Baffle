@@ -16,6 +16,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use zip::ZipArchive;
 
 mod detect;
+pub mod doubles;
 pub mod game;
 pub mod import;
 pub mod sync;

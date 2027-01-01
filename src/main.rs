@@ -6,6 +6,7 @@ mod mods;
 #[cfg(target_os = "linux")]
 mod shortcuts;
 
+use mods::doubles::Doubles;
 use mods::import::{self, Found, Imported, Target};
 use mods::{Answers, Candidate, Item, Outcome, R, busy, ini_get};
 use serde::Serialize;
@@ -205,6 +206,13 @@ fn set_enabled(app: AppHandle, game: &str, rel: &str, enable: bool) -> R<()> {
         return mods::game::set_enabled(&need_game(&app, game)?, id, enable);
     }
     mods::set_enabled(&need_mods(&app, game)?, rel, enable)
+}
+
+/// What's there twice, and paints left behind by bikes.
+#[tauri::command(async)]
+fn doubles(app: AppHandle, game: &str) -> R<Doubles> {
+    let _lock = busy();
+    Ok(mods::doubles::find(&need_mods(&app, game)?, install_dir(&app, self::game(game)?).as_deref()))
 }
 
 /// Switches many mods at once. Returns what went wrong; the others are switched.
@@ -513,7 +521,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            status, set_enabled, set_all, remove, restore, install, forget_unpacked, downloads, find_imports, pick_import, import_mods, stop_import, pick_files, pick_folder, open, find_update, install_update,
+            status, set_enabled, set_all, remove, restore, doubles, install, forget_unpacked, downloads, find_imports, pick_import, import_mods, stop_import, pick_files, pick_folder, open, find_update, install_update,
             devices::devices, devices::set_hosting, devices::set_by_hand, devices::forget, devices::find_hosts, devices::pair,
             devices::pair_answer, devices::sync, devices::stop_sync, devices::add_to_steam
         ])
