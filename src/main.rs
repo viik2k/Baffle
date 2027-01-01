@@ -227,7 +227,7 @@ fn set_all(app: AppHandle, game: &str, rels: Vec<String>, enable: bool) -> R<Vec
 fn remove(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<bool> {
     let _lock = busy();
     if let Some(id) = rel.strip_prefix(mods::game::PREFIX) {
-        return mods::game::remove(&need_game(&app, game)?, id).map(|_| false);
+        return mods::game::remove(&need_game(&app, game)?, id);
     }
     mods::remove(&need_mods(&app, game)?, rel, enabled)
 }
@@ -236,6 +236,9 @@ fn remove(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<bool> {
 #[tauri::command(async)]
 fn restore(app: AppHandle, game: &str, rel: &str, enabled: bool) -> R<()> {
     let _lock = busy();
+    if let Some(id) = rel.strip_prefix(mods::game::PREFIX) {
+        return mods::game::restore(&need_game(&app, game)?, id);
+    }
     mods::restore(&need_mods(&app, game)?, rel, enabled)
 }
 

@@ -318,6 +318,56 @@ fn a_plugin_installs_switches_off_and_goes_without_a_trace() {
     assert_eq!(children(&t.0).iter().filter(|p| p.is_dir()).count(), 2, "nothing is left next to them");
 }
 
+/// A trash that keeps things, for as long as this is held.
+fn keep_trash() -> TempDir {
+    let can = tree(&[]);
+    wastebin::CAN.set(Some(can.0.clone()));
+    can
+}
+
+#[test]
+fn a_removed_mod_comes_back() {
+    let _can = keep_trash();
+    let t = tree(&["mods.disabled/bikes/A/x.hrc", "mods.disabled/bikes/A/paints/p.pnt"]);
+    let mods = t.0.join("mods");
+    assert!(remove(&mods, "bikes/A", false).unwrap());
+    restore(&mods, "bikes/A", false).unwrap();
+    assert_eq!(all(&t).len(), 2);
+    assert!(restore(&mods, "bikes/A", false).is_err());
+}
+
+#[test]
+fn a_removed_plugin_comes_back() {
+    let _can = keep_trash();
+    let (t, game) = with_game();
+    let read = |f: &str| fs::read_to_string(game.join(f)).unwrap();
+    let from = tree(&["Menu/ui/logo.tga", "Menu/plugins/menu64.dlo"]);
+    fs::write(from.0.join("Menu/ui.pkz"), "new menu").unwrap();
+    put_both(&t, &from.0.join("Menu"), Answers::default()).unwrap();
+    let id = game::list(&game)[0].name.clone();
+
+    for on in [true, false] {
+        game::set_enabled(&game, &id, on).unwrap();
+        let before = (game_files(&t), read("ui.pkz"));
+        assert!(game::remove(&game, &id).unwrap());
+        assert_eq!((game_files(&t), read("ui.pkz")), (STOCK.map(String::from).to_vec(), "game/ui.pkz".into()));
+        game::restore(&game, &id).unwrap();
+        assert_eq!((game_files(&t), read("ui.pkz")), before, "enabled: {on}");
+        assert_eq!(game::list(&game)[0].enabled, on);
+    }
+    // The game's own file is still safe for when it's switched off again.
+    game::set_enabled(&game, &id, true).unwrap();
+    game::set_enabled(&game, &id, false).unwrap();
+    assert_eq!(read("ui.pkz"), "game/ui.pkz");
+
+    // Installed again in the meantime: that one stays.
+    game::set_enabled(&game, &id, true).unwrap();
+    game::remove(&game, &id).unwrap();
+    put_both(&t, &from.0.join("Menu"), Answers::default()).unwrap();
+    assert!(game::restore(&game, &id).unwrap_err().contains("new"));
+    assert_eq!(read("ui.pkz"), "new menu");
+}
+
 #[test]
 fn the_games_own_files_come_back() {
     let (t, game) = with_game();

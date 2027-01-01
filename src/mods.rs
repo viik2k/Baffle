@@ -381,40 +381,96 @@ pub fn set_all<'a>(mods: &Path, rels: impl Iterator<Item = &'a str>, enable: boo
 }
 
 /// What went to the trash since the start, by where it was.
-static TRASHED: Mutex<BTreeMap<PathBuf, trash::TrashItem>> = Mutex::new(BTreeMap::new());
+static TRASHED: Mutex<BTreeMap<PathBuf, wastebin::Item>> = Mutex::new(BTreeMap::new());
+
+fn trashed() -> MutexGuard<'static, BTreeMap<PathBuf, wastebin::Item>> {
+    TRASHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends `path` to the trash. Returns whether `bring_back` can get it out again.
+fn discard(path: &Path) -> Result<bool, trash::Error> {
+    let item = wastebin::put(path)?;
+    let known = item.is_some();
+    let mut trashed = trashed();
+    trashed.remove(path);
+    trashed.extend(item.map(|item| (path.to_path_buf(), item)));
+    Ok(known)
+}
+
+/// Puts what `discard` sent away back where it was. None if it doesn't know about it.
+fn bring_back(path: &Path) -> Option<R<()>> {
+    let item = trashed().remove(path)?;
+    let put = || {
+        fs::create_dir_all(path.parent().unwrap_or(path)).map_err(|e| e.to_string())?;
+        wastebin::take(item).map_err(|e| format!("Couldn't bring it back: {e}"))
+    };
+    Some(put())
+}
 
 /// Returns whether `restore` can bring it back.
 pub fn remove(mods: &Path, rel: &str, enabled: bool) -> R<bool> {
     let path = locate(mods, rel, enabled)?;
-    let listed = || if cfg!(test) { None } else { trash::os_limited::list().ok() };
-    let before: Option<BTreeSet<_>> = listed().map(|l| l.into_iter().map(|i| i.id).collect());
-    to_trash(&path).map_err(|e| format!("Couldn't move it to the trash: {e}"))?;
-    // Not by its name or time: systems disagree on those.
-    let mut new: Vec<_> = before.zip(listed()).map(|(b, l)| l.into_iter().filter(|i| !b.contains(&i.id)).collect()).unwrap_or_default();
-    let mut trashed = TRASHED.lock().unwrap_or_else(PoisonError::into_inner);
-    trashed.remove(&path);
-    if new.len() == 1 { trashed.insert(path, new.remove(0)); return Ok(true) }
-    Ok(false)
+    discard(&path).map_err(|e| format!("Couldn't move it to the trash: {e}"))
 }
 
 /// Brings back what `remove` put in the trash.
 pub fn restore(mods: &Path, rel: &str, enabled: bool) -> R<()> {
     let path = root(mods, enabled).join(rel);
-    let gone = || format!("{rel} is no longer in the trash");
     if path.symlink_metadata().is_ok() {
         return Err(format!("There's a new {rel} now, so the old one stays in the trash"));
     }
-    let item = TRASHED.lock().unwrap_or_else(PoisonError::into_inner).remove(&path).ok_or_else(gone)?;
-    fs::create_dir_all(path.parent().unwrap_or(&path)).map_err(|e| e.to_string())?;
-    trash::os_limited::restore_all([item]).map_err(|e| format!("Couldn't bring it back: {e}"))
+    bring_back(&path).unwrap_or_else(|| Err(format!("{rel} is no longer in the trash")))
 }
 
-fn to_trash(path: &Path) -> Result<(), trash::Error> {
-    if cfg!(test) {
-        let _ = fs::remove_dir_all(path).or_else(|_| fs::remove_file(path));
-        return Ok(());
+/// The system's trash.
+#[cfg(not(test))]
+mod wastebin {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    pub type Item = trash::TrashItem;
+
+    /// Returns what it is in the trash now, when that can be told.
+    pub fn put(path: &Path) -> Result<Option<Item>, trash::Error> {
+        let listed = || trash::os_limited::list().ok();
+        let before: Option<BTreeSet<_>> = listed().map(|l| l.into_iter().map(|i| i.id).collect());
+        trash::delete(path)?;
+        // Not by its name or time: systems disagree on those.
+        let mut new: Vec<_> = before.zip(listed()).map(|(b, l)| l.into_iter().filter(|i| !b.contains(&i.id)).collect()).unwrap_or_default();
+        Ok((new.len() == 1).then(|| new.remove(0)))
     }
-    trash::delete(path)
+
+    pub fn take(item: Item) -> Result<(), trash::Error> {
+        trash::os_limited::restore_all([item])
+    }
+}
+
+/// Tests leave your trash alone. What they remove is gone, unless they set a folder to keep it in.
+#[cfg(test)]
+mod wastebin {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    thread_local!(pub static CAN: RefCell<Option<PathBuf>> = const { RefCell::new(None) });
+    /// Where it is now, and where it was.
+    pub type Item = (PathBuf, PathBuf);
+
+    pub fn put(path: &Path) -> Result<Option<Item>, trash::Error> {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let Some(can) = CAN.with_borrow(Clone::clone) else {
+            let _ = fs::remove_dir_all(path).or_else(|_| fs::remove_file(path));
+            return Ok(None);
+        };
+        let to = can.join(N.fetch_add(1, Ordering::Relaxed).to_string());
+        fs::rename(path, &to).unwrap();
+        Ok(Some((to, path.to_path_buf())))
+    }
+
+    pub fn take((from, to): Item) -> Result<(), std::io::Error> {
+        fs::rename(from, to)
+    }
 }
 
 // ---------------------------------------------------------------- installing
@@ -782,7 +838,7 @@ fn finish(moves: &[(PathBuf, PathBuf)], bins: Vec<PathBuf>) -> R<Option<String>>
         bins.iter().for_each(|b| remove_empty(b));
         return Err(e);
     }
-    let kept: Vec<_> = bins.iter().filter(|b| b.exists() && to_trash(b).is_err()).map(|b| b.display().to_string()).collect();
+    let kept: Vec<_> = bins.iter().filter(|b| b.exists() && wastebin::put(b).is_err()).map(|b| b.display().to_string()).collect();
     Ok((!kept.is_empty()).then(|| format!("The old version is in {}", kept.join(" and "))))
 }
 

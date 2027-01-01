@@ -330,7 +330,22 @@ pub fn set_enabled(stock: &Path, id: &str, enable: bool) -> R<()> {
     Ok(())
 }
 
-pub fn remove(stock: &Path, id: &str) -> R<()> {
+/// What `remove` took out of a game's folder since the start, by game folder and mod.
+static REMOVED: Mutex<BTreeMap<(PathBuf, String), Removal>> = Mutex::new(BTreeMap::new());
+
+struct Removal {
+    /// The folder with what was taken out, on its way to the trash.
+    bin: PathBuf,
+    /// Everything that was moved, the game's own files going back included.
+    moves: Moves,
+}
+
+fn removed() -> MutexGuard<'static, BTreeMap<(PathBuf, String), Removal>> {
+    REMOVED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Returns whether `restore` can bring it back.
+pub fn remove(stock: &Path, id: &str) -> R<bool> {
     let m = find(stock, id)?;
     let mut c = Change::new(stock, &m.receipt.name)?;
     for f in &m.receipt.files {
@@ -350,10 +365,33 @@ pub fn remove(stock: &Path, id: &str) -> R<()> {
         let theirs = |o: &Mod| o.enabled && (o.has(&rel) || o.receipt.dirs.iter().any(|d| !m.receipt.dirs.contains(d) && Path::new(&rel).starts_with(d)));
         if !others.iter().any(theirs) && !c.moves.iter().any(|(from, _)| *from == f) { c.toss(f, &rel) }
     }
-    c.done(stock, vec![], vec![])?;
+    let Change { moves, bin, fresh, .. } = c;
+    commit(&moves)?;
+    drop(fresh);
     remove_empty(&off(stock, &m.receipt.name));
     tidy(stock, &m);
     remove_empty(&stock.join(DIR));
+    // When the trash won't have it, it stays in the folder, and comes back from there.
+    let restorable = discard(&bin).unwrap_or(true);
+    removed().insert((stock.to_path_buf(), id.to_owned()), Removal { bin, moves });
+    Ok(restorable)
+}
+
+/// Undoes `remove`.
+pub fn restore(stock: &Path, id: &str) -> R<()> {
+    let key = (stock.to_path_buf(), id.to_owned());
+    let removal = removed().remove(&key).ok_or_else(|| format!("{id} is no longer in the trash"))?;
+    // Another install may have taken its place. A file of the game that went back there is expected.
+    let went_back = |p: &PathBuf| removal.moves.iter().any(|(_, to)| to == p);
+    if removal.moves.iter().any(|(from, _)| from.symlink_metadata().is_ok() && !went_back(from)) {
+        return Err(format!("There's a new {id} now, so the old one stays in the trash"));
+    }
+    if !removal.bin.exists() {
+        bring_back(&removal.bin).unwrap_or_else(|| Err(format!("{id} is no longer in the trash")))?;
+    }
+    let back: Moves = removal.moves.iter().rev().map(|(from, to)| (to.clone(), from.clone())).collect();
+    commit(&back)?;
+    remove_empty(&removal.bin);
     Ok(())
 }
 
