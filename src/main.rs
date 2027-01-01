@@ -41,14 +41,29 @@ fn game(id: &str) -> R<&'static Game> {
 // ---------------------------------------------------------------- finding things
 
 fn steam_roots(app: &AppHandle) -> Vec<PathBuf> {
-    // ponytail: the default Steam folders only. Read the registry if someone moved it on Windows.
     let home = app.path().home_dir().unwrap_or_default();
-    [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam", "snap/steam/common/.local/share/Steam"]
-        .iter()
-        .map(|p| home.join(p))
+    let linux = [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam", "snap/steam/common/.local/share/Steam"];
+    registered_steam()
+        .into_iter()
         .chain([PathBuf::from(r"C:\Program Files (x86)\Steam")])
+        .chain(linux.iter().map(|p| home.join(p)))
         .filter(|p| p.join("steamapps").is_dir())
         .collect()
+}
+
+/// Where Windows says Steam is, for when it isn't in Program Files.
+#[cfg(windows)]
+fn registered_steam() -> Vec<PathBuf> {
+    use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+    // Steam keeps the first one up to date, the installer wrote the second.
+    let user = CURRENT_USER.open(r"Software\Valve\Steam").and_then(|k| k.get_string("SteamPath"));
+    let machine = LOCAL_MACHINE.open(r"SOFTWARE\WOW6432Node\Valve\Steam").and_then(|k| k.get_string("InstallPath"));
+    // SteamPath has forward slashes, which Explorer doesn't take.
+    [user, machine].into_iter().flatten().map(|p| PathBuf::from(p.replace('/', "\\"))).collect()
+}
+#[cfg(not(windows))]
+fn registered_steam() -> Vec<PathBuf> {
+    vec![]
 }
 
 /// The value of a `"key"  "value"` line in Steam's .vdf and .acf files.

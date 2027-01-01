@@ -246,6 +246,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-updater",
  "trash",
+ "windows-registry",
  "zip",
 ]
 
