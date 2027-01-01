@@ -426,6 +426,9 @@ pub struct Outcome {
     pub installed: Vec<String>,
     /// Already there. Nothing was changed; install again with `replace`.
     pub conflicts: Vec<String>,
+    /// Those of the conflicts that are a track of the same name in another folder. It may be a
+    /// different track: install again with `replace`, or `keep_both` to leave it be.
+    pub twins: Vec<String>,
     /// The files don't say where they go. Nothing was changed; install again with an answer.
     pub ask: Option<Ask>,
     pub note: Option<String>,
@@ -451,6 +454,7 @@ pub struct Answers {
     pub place: Option<String>,
     pub variants: Vec<String>,
     pub replace: bool,
+    pub keep_both: bool,
 }
 
 /// What was unpacked for a question, so the answer doesn't have to unpack it again.
@@ -568,6 +572,14 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
         let files = plan.game.iter().map(|(f, _)| file_name(f)).collect();
         return later(up, Outcome { ask: Some(Ask { kind: "game", files, options: vec![], skip: false }), ..Default::default() });
     }
+    let twins = if answers.keep_both { vec![] } else { twin_tracks(mods, &plan) };
+
+    // Replacing puts the new one where the old one was, so it stays sorted the way you had it.
+    if answers.replace {
+        for twin in &twins {
+            plan.move_track(&twin.new, &twin.new_home());
+        }
+    }
     for (_, to) in &mut plan.files {
         *to = resolve(mods, to).strip_prefix(mods).map(Path::to_path_buf).unwrap_or(to.clone());
     }
@@ -579,6 +591,12 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
     let mut conflicts = BTreeSet::new();
     let bikes = whole_bikes(&plan.files);
     let mut emptied = vec![];
+    // Every copy of a twin goes, also one that isn't where the new one will be.
+    for old_track in twins.iter().flat_map(|t| &t.old) {
+        conflicts.insert(slashes(&old_track.rel));
+        old.extend(files_under(&old_track.path).into_iter().map(|f| (key(&f), f)));
+        emptied.push(old_track.path.clone());
+    }
     for enabled in [true, false] {
         let base = self::root(mods, enabled);
         // The same mod can come as Foo.pkz and as a folder Foo, and a new version of a bike must not
@@ -624,7 +642,8 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
         conflicts.extend(game::conflicts(stock, name, &plan.game));
     }
     if !conflicts.is_empty() && !answers.replace {
-        return later(up, Outcome { conflicts: conflicts.into_iter().collect(), ..Default::default() });
+        let twins = twins.iter().flat_map(|t| &t.old).map(|t| slashes(&t.rel)).collect();
+        return later(up, Outcome { conflicts: conflicts.into_iter().collect(), twins, ..Default::default() });
     }
 
     let old = old.into_values().collect();
@@ -658,6 +677,67 @@ pub fn install(mods: &Path, stock: Option<&Path>, src: &Path, answers: &Answers)
         notes.push(format!("Left out {first}{}, which the game doesn't use", if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) }));
     }
     Ok(Outcome { installed, note: (!notes.is_empty()).then(|| notes.join("\n")), launch, ..Default::default() })
+}
+
+/// A track that is installed already, in another folder than the new one would go to.
+struct Twin {
+    /// Where the new one would go, below the mods folder: a folder, or a .pkz.
+    new: PathBuf,
+    old: Vec<Installed>,
+}
+struct Installed {
+    rel: PathBuf,
+    path: PathBuf,
+}
+
+impl Twin {
+    /// Beside the old one, which can be a folder where the new one is a .pkz, or the other way.
+    fn new_home(&self) -> PathBuf {
+        self.old[0].rel.with_file_name(self.new.file_name().unwrap_or_default())
+    }
+}
+
+/// The tracks in the plan that you have in another folder. Without one of that name where it would
+/// go, installing would add it a second time.
+fn twin_tracks(mods: &Path, plan: &detect::Plan) -> Vec<Twin> {
+    let track = |p: &Path| p.iter().next().and_then(category) == Some("tracks");
+    let packed = plan.files.iter().map(|(_, to)| to).filter(|to| track(to) && has_ext(to, "pkz"));
+    let new: Vec<_> = plan.tracks.iter().filter(|t| track(t)).chain(packed).collect();
+    if new.is_empty() {
+        return vec![];
+    }
+    let mut have = vec![];
+    for enabled in [true, false] {
+        let base = root(mods, enabled);
+        for path in tracks_in(&resolve(&base, Path::new("tracks")), 0) {
+            let rel = path.strip_prefix(&base).unwrap_or(&path).to_path_buf();
+            have.push(Installed { rel, path });
+        }
+    }
+    let name = |p: &Path| if has_ext(p, "pkz") { stem(p).to_lowercase() } else { file_name(p).to_lowercase() };
+    let folder = |p: &Path| p.parent().map(|d| slashes(d).to_lowercase());
+    new.into_iter().filter_map(|new| {
+        let (same, other): (Vec<_>, Vec<_>) = have.iter().filter(|h| name(&h.rel) == name(new)).partition(|h| folder(&h.rel) == folder(new));
+        // With one in the same place, that one is being replaced, and the others are left alone.
+        if !same.is_empty() || other.is_empty() {
+            return None;
+        }
+        let old = other.into_iter().map(|h| Installed { rel: h.rel.clone(), path: h.path.clone() }).collect();
+        Some(Twin { new: new.clone(), old })
+    }).collect()
+}
+
+/// Every track below `dir`, however they're sorted into folders.
+fn tracks_in(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    children(dir).into_iter().flat_map(|p| {
+        if p.is_dir() && !is_mod_dir(&p, "tracks") {
+            if depth < 5 { tracks_in(&p, depth + 1) } else { vec![] }
+        } else if p.is_dir() || has_ext(&p, "pkz") {
+            vec![p]
+        } else {
+            vec![]
+        }
+    }).collect()
 }
 
 /// Folders in the plan with a complete bike in them. A package can also hold a few files to put over

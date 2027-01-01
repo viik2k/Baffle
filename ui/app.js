@@ -456,10 +456,11 @@ async function installOne({ game, path, keep }, tell) {
     if (out.ask?.kind === 'package' && run.same) { answers.package = run.same; continue }
     tell(WAITING)
     const kind = out.ask?.kind ?? 'replace'
-    const ask = { replace: () => askReplace(game.id, out.conflicts), variant: () => askVariant(out.ask), game: () => askGame(game) }[kind] ?? (() => askWhere(out.ask, game))
+    const ask = { replace: () => askReplace(game.id, out.conflicts, out.twins), variant: () => askVariant(out.ask), game: () => askGame(game) }[kind] ?? (() => askWhere(out.ask, game))
     const answer = await ask()
     if (answer == null) { invoke('forget_unpacked'); return null }
     if (kind === 'variant') answers.variants.push(answer)
+    else if (answer === 'both') answers.keep_both = true
     else if (kind !== 'game') answers[kind] = answer
   }
 }
@@ -677,15 +678,20 @@ const askLaunch = text => question(done => [
     el('button.main', { autofocus: true, onclick() { copy(text).then(() => { this.textContent = 'Copied' }, oops) } }, 'Copy')),
 ])
 
-function askReplace(id, conflicts) {
+/** `twins` are tracks with the same name in another folder, which may be different ones. */
+function askReplace(id, conflicts, twins) {
   const { mods } = games.find(g => g.id === id)
   const old = new Set(conflicts.map(c => mods.find(m => m.rel === c || c.startsWith(m.rel + '/') || m.rel.startsWith(c + '/')) ?? { label: c }))
   const one = old.size === 1
   return question(done => [
-    el('h2', {}, one ? 'You already have this one' : `You already have ${old.size} of these`),
-    el('div.rows', {}, [...old].map(m => el('div.row', {}, el('span', {}, el('b', { title: m.label }, m.label), el('small', {}, m.rel ? facts(m) : ''))))),
-    el('p', {}, `Replacing moves the old ${one ? 'version' : 'versions'} to the trash.`),
-    el('footer', {}, el('button.quiet', { onclick: () => done(null) }, `Keep the old ${one ? 'one' : 'ones'}`), el('button.main', { autofocus: true, onclick: () => done(true) }, 'Replace')),
+    el('h2', {}, !one ? `You already have ${old.size} of these` : twins.length ? 'You may have this one already' : 'You already have this one'),
+    el('div.rows', {}, [...old].map(m => el('div.row', {}, el('span', {}, el('b', { title: m.label }, m.label),
+      el('small', {}, !m.rel ? '' : twins.includes(m.rel) ? `In ${m.rel.split('/').slice(0, -1).join('/')} · ${facts(m)}` : facts(m)))))),
+    el('p', {}, [twins.length > 0 && 'A track with the same name is in another folder. It may be a different one.',
+      `Replacing moves the old ${one ? 'version' : 'versions'} to the trash.`].filter(Boolean).join(' ')),
+    el('footer', {}, el('button.quiet', { onclick: () => done(null) }, twins.length ? 'Cancel' : `Keep the old ${one ? 'one' : 'ones'}`),
+      twins.length > 0 && el('button', { onclick: () => done('both') }, 'Keep both'),
+      el('button.main', { autofocus: true, onclick: () => done(true) }, 'Replace')),
   ])
 }
 

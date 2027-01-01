@@ -133,6 +133,46 @@ fn replacing_a_laid_out_track_only_touches_that_track() {
 }
 
 #[test]
+fn a_track_in_another_folder_is_asked_about() {
+    let files = ["mods/tracks/PineRidge/PineRidge.map", "mods/tracks/PineRidge/PineRidge.ini", "mods/tracks/PineRidge/stale.edf"];
+    let new = ["mods/tracks/motocross/PineRidge/PineRidge.map", "mods/tracks/motocross/PineRidge/PineRidge.ini"];
+
+    let t = tree(&files);
+    let zip = archive(&t, "v2.zip", &new);
+    let before = all(&t);
+    let out = put(&t, &zip, Answers::default()).unwrap();
+    assert_eq!((out.conflicts, out.twins), (vec!["tracks/PineRidge".to_owned()], vec!["tracks/PineRidge".to_owned()]));
+    assert_eq!(all(&t), before);
+
+    // Replacing keeps it where you had it.
+    let out = put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t), ["mods/tracks/PineRidge/PineRidge.ini", "mods/tracks/PineRidge/PineRidge.map"]);
+    assert_eq!(out.installed, ["tracks/PineRidge/PineRidge.ini", "tracks/PineRidge/PineRidge.map"]);
+
+    // Or it's another track, which gets its own place.
+    let t = tree(&files);
+    let zip = archive(&t, "other.zip", &new);
+    put(&t, &zip, Answers { keep_both: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t).len(), 5);
+}
+
+#[test]
+fn a_packed_track_is_the_same_as_its_folder() {
+    let t = tree(&["mods.disabled/tracks/sx/farm.pkz"]);
+    let zip = archive(&t, "farm.zip", &["farm/farm.map", "farm/farm.ini"]);
+    assert_eq!(put(&t, &zip, Answers::default()).unwrap().twins, ["tracks/sx/farm.pkz"]);
+    put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t), ["mods/tracks/sx/farm/farm.ini", "mods/tracks/sx/farm/farm.map"]);
+    assert!(!t.0.join("mods.disabled").exists());
+
+    let t = tree(&["mods/tracks/sx/farm/farm.map", "mods/tracks/sx/farm/farm.ini"]);
+    let zip = archive(&t, "packed.zip", &["tracks/farm.pkz"]);
+    assert_eq!(put(&t, &zip, Answers::default()).unwrap().twins, ["tracks/sx/farm"]);
+    put(&t, &zip, Answers { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(all(&t), ["mods/tracks/sx/farm.pkz"]);
+}
+
+#[test]
 fn asks_where_paints_and_locked_packages_go() {
     let t = tree(&["mods/bikes/KTM.pkz"]);
     let zip = archive(&t, "paint.zip", &["red.pnt", "preview.jpg"]);

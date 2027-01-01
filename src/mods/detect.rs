@@ -44,6 +44,18 @@ pub struct Plan {
     pub left: Vec<PathBuf>,
 }
 
+impl Plan {
+    /// Sends what was going to `from`, a track's folder or .pkz, to `to`.
+    pub fn move_track(&mut self, from: &Path, to: &Path) {
+        let paths = self.files.iter_mut().map(|(_, dest)| dest).chain(&mut self.tracks);
+        for path in paths {
+            let Ok(rest) = path.strip_prefix(from) else { continue };
+            // Joining nothing would add a slash.
+            *path = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+        }
+    }
+}
+
 pub fn any_ext(p: &Path, exts: &[&str]) -> bool {
     exts.iter().any(|e| has_ext(p, e))
 }
