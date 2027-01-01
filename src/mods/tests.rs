@@ -460,6 +460,17 @@ fn text_from_old_windows_programs() {
 }
 
 #[test]
+fn text_in_the_code_pages_of_old_windows() {
+    // Western European: curly quotes, and accents next to each other.
+    assert_eq!(text(b"The \x93Big\x94 one, cr\xe9\xe9e \x96 G\xe4\xdfchen"), "The \u{201c}Big\u{201d} one, cr\u{e9}\u{e9}e \u{2013} G\u{e4}\u{df}chen");
+    // Cyrillic: "name=<track> <yo> <number sign>"
+    assert_eq!(text(b"name=\xd2\xf0\xe0\xf1\xf1\xe0 \xb8 \xb9"), "name=\u{422}\u{440}\u{430}\u{441}\u{441}\u{430} \u{451} \u{2116}");
+    // The ends of both tables.
+    assert_eq!((windows_1251(0x80), windows_1251(0xbf), windows_1251(0xff)), ('\u{402}', '\u{457}', '\u{44f}'));
+    assert_eq!((windows_1252(0x80), windows_1252(0x9f), windows_1252(0xff)), ('\u{20ac}', '\u{178}', '\u{ff}'));
+}
+
+#[test]
 fn switching_many_at_once() {
     let t = tree(&[
         "mods/bikes/A/x.hrc", "mods/bikes/A/paints/p.pnt", "mods/tracks/T/a.map", "mods/tracks/U.pkz",

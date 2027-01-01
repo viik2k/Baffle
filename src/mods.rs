@@ -265,11 +265,37 @@ pub fn thumbnail(mods: &Path, rel: &str, enabled: bool) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-/// The text of an .ini. Older Windows programs save accents as one byte, which isn't UTF-8.
-// ponytail: Latin-1, so curly quotes and Cyrillic come out wrong. A code page table if someone needs them.
+/// The text of an .ini. Older Windows programs save it one byte to a letter, in the code page of
+/// that PC: Cyrillic (1251) or Western European (1252). The file doesn't say which.
 pub fn text(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| bytes.iter().map(|b| *b as char).collect())
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_owned();
+    }
+    // From 0xC0 up are accented letters in one and the alphabet in the other. Accents hardly ever
+    // come three in a row, Cyrillic words nearly always do.
+    let cyrillic = bytes.windows(3).any(|w| w.iter().all(|b| *b >= 0xc0));
+    bytes.iter().map(|&b| if cyrillic { windows_1251(b) } else { windows_1252(b) }).collect()
+}
+
+fn windows_1251(byte: u8) -> char {
+    // 0x80 to 0xBF
+    const SYMBOLS: &str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\u{98}™љ›њќћџ\u{a0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{ad}®Ї°±Ііґµ¶·ё№є»јЅѕї";
+    match byte {
+        0x00..0x80 => byte as char,
+        0x80..0xc0 => SYMBOLS.chars().nth(usize::from(byte - 0x80)).unwrap_or(char::REPLACEMENT_CHARACTER),
+        // А to я, in order.
+        0xc0.. => char::from_u32(0x410 + u32::from(byte - 0xc0)).unwrap_or(char::REPLACEMENT_CHARACTER),
+    }
+}
+
+/// Latin-1, except for the quotes, dashes and such that Windows put between 0x80 and 0x9F.
+fn windows_1252(byte: u8) -> char {
+    const SYMBOLS: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    match byte {
+        0x80..0xa0 => SYMBOLS.chars().nth(usize::from(byte - 0x80)).unwrap_or(char::REPLACEMENT_CHARACTER),
+        _ => byte as char,
+    }
 }
 
 pub fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
