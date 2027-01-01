@@ -2,7 +2,7 @@
 
 use crate::link::{self, Device, Found, Keys, Peer, Progress, Served, Synced};
 use crate::mods::R;
-use crate::{GAMES, need_mods};
+use crate::{GAMES, need_game, need_mods};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,8 @@ struct Config {
     host: Option<Peer>,
     /// Don't sync with it until asked to.
     by_hand: bool,
+    /// Plugins and other mods in the game's folder sync too. Off until someone turns it on.
+    plugins: bool,
 }
 
 pub struct Devices {
@@ -129,6 +131,12 @@ impl Device for App {
     fn folder(&self, game: &str) -> R<PathBuf> {
         need_mods(&self.0, game)
     }
+    fn plugins(&self) -> bool {
+        lock(&self.state().config).plugins
+    }
+    fn game_folder(&self, game: &str) -> R<PathBuf> {
+        need_game(&self.0, game)
+    }
     fn store(&self) -> PathBuf {
         crate::store(&self.0)
     }
@@ -210,6 +218,7 @@ pub struct Overview {
     clients: Vec<Peer>,
     host: Option<Peer>,
     by_hand: bool,
+    plugins: bool,
 }
 
 #[tauri::command(async)]
@@ -219,7 +228,7 @@ pub fn devices(app: AppHandle) -> Overview {
     let c = lock(&state.config).clone();
     Overview {
         name: name(), deck: is_deck(), game_mode: game_mode(), can_add_to_steam: can_add(&app),
-        hosting, address: hosting.then(link::local_address).flatten(), clients: c.clients, host: c.host, by_hand: c.by_hand,
+        hosting, address: hosting.then(link::local_address).flatten(), clients: c.clients, host: c.host, by_hand: c.by_hand, plugins: c.plugins,
     }
 }
 
@@ -232,6 +241,11 @@ pub fn set_hosting(app: AppHandle, on: bool) -> R<()> {
 #[tauri::command(async)]
 pub fn set_by_hand(app: AppHandle, on: bool) -> R<()> {
     change(&app, |c| c.by_hand = on)
+}
+
+#[tauri::command(async)]
+pub fn set_plugins(app: AppHandle, on: bool) -> R<()> {
+    change(&app, |c| c.plugins = on)
 }
 
 /// Forgets a device, whichever way round it was connected.
@@ -263,7 +277,7 @@ pub fn pair_answer(app: AppHandle, yes: bool) {
 }
 
 #[tauri::command(async)]
-pub fn sync(app: AppHandle, sure: bool, progress: Channel<Progress>) -> R<Synced> {
+pub fn sync(app: AppHandle, sure: bool, approved: Vec<String>, progress: Channel<Progress>) -> R<Synced> {
     let state = app.state::<Devices>();
     let mut host = lock(&state.config).host.clone().ok_or("There's no host to sync with")?;
     state.stop.store(false, Ordering::Relaxed);
@@ -277,7 +291,7 @@ pub fn sync(app: AppHandle, sure: bool, progress: Channel<Progress>) -> R<Synced
         }
         !state.stop.load(Ordering::Relaxed)
     };
-    let result = link::sync(&App(app.clone()), &mut host, sure, &tell);
+    let result = link::sync(&App(app.clone()), &mut host, sure, &approved, &tell);
     if host.addr != addr {
         change(&app, |c| if let Some(h) = c.host.as_mut().filter(|h| h.key == host.key) { h.addr = host.addr })?;
     }

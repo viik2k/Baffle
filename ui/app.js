@@ -942,7 +942,7 @@ async function loadDevices() {
   devicesOpen?.redraw()
 }
 
-let devicesOpen = null, connecting = false, trouble = ''
+let devicesOpen = null, connecting = false, trouble = '', waiting = 0
 async function devicesSheet() {
   await loadDevices().catch(oops)
   const opened = question(done => {
@@ -950,11 +950,17 @@ async function devicesSheet() {
     const act = (what, args) => invoke(what, args).catch(oops).then(loadDevices)
     const toggle = (text, checked, change) => el('label.state', {}, text, el('span.switch', {}, el('input', { type: 'checkbox', role: 'switch', checked, onchange() { change(this.checked) } })))
     const shut = el('button.quiet', { onclick: () => done(null) }, 'Close')
+    const plugins = () => [
+      toggle('Sync plugins too', me.plugins, on => act('set_plugins', { on }).then(() => on && autoSync(true))),
+      el('p', {}, 'Plugins and other mods in the game\'s folder run with the game. Turn this on on both devices, and only for one you trust. The device that connects asks before it copies or deletes any.'),
+    ]
     const parts = () => me.host ? [
       el('h2', {}, `Syncs with ${me.host.name}`),
       el('p', {}, syncing ? 'Syncing now.' : trouble || (localStorage.synced ? `Last synced ${new Date(+localStorage.synced).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.` : 'Not synced yet.')),
+      me.plugins && waiting > 0 && el('p', {}, el('b', {}, `${plural(waiting, 'plugin')} waiting for your yes. Press Sync now.`)),
       toggle('Sync by itself', !me.by_hand, on => act('set_by_hand', { on: !on }).then(() => autoSync())),
       el('p', {}, `It does while Baffle is open on both. A mod you delete here is deleted there too, and the other way round. Switching mods on and off stays separate.`),
+      ...plugins(),
       el('footer', {},
         el('button.quiet', { onclick: () => act('forget', { key: me.host.key }).then(look) }, 'Disconnect'), shut,
         el('button.main', { autofocus: true, disabled: syncing, onclick: () => { done(null); sync() } }, 'Sync now')),
@@ -966,6 +972,7 @@ async function devicesSheet() {
         el('p', {}, 'Now open this window on the other device and choose ', el('b', {}, me.name), '.', ...me.address ? [' If it isn\'t in the list, enter the address ', el('b', {}, me.address), '.'] : []),
         me.clients.length && el('div.rows', {}, me.clients.map(c => el('div.row', {}, el('span', {}, el('b', {}, c.name), el('small', {}, 'Can sync with this host')),
           el('button', { onclick: () => act('forget', { key: c.key }) }, 'Forget')))),
+        ...plugins(),
       ] : [el('h3', {}, 'Or connect to a host'), rows, address],
       el('footer', {}, shut),
     ].filter(Boolean)
@@ -1059,10 +1066,10 @@ async function sync(quiet = false) {
     const done = p.total ? p.done / p.total : null
     job.set({ kind: 'busy', icon: 'sync', title: p.checking ? `Comparing with ${host}` : `Syncing with ${host}`, text: p.name || gameName(p.game), share: done != null && `${Math.floor(done * 100)}%`, done, stop })
   }
-  const go = sure => {
+  const go = (sure, approved = []) => {
     const progress = new window.__TAURI__.core.Channel()
     progress.onmessage = tell
-    return invoke('sync', { sure, progress })
+    return invoke('sync', { sure, approved, progress })
   }
   try {
     if (!quiet) tell({ checking: true, name: 'Looking for it in your network' })
@@ -1074,13 +1081,31 @@ async function sync(quiet = false) {
       if (!await askSync(out.games, host)) return
       out = await go(true)
     }
+    // Plugins are only copied after a yes, and by itself it doesn't ask.
+    let left = out.games.flatMap(g => g.plugins)
+    if (left.length && !quiet) {
+      job?.close()
+      job = null
+      const approved = await askPlugins(out.games, host)
+      if (approved?.length) {
+        out = together(out, await go(true, approved))
+        left = out.games.flatMap(g => g.plugins)
+      }
+    } else if (left.length) tellWaiting(left)
+    else delete localStorage.waiting
+    waiting = left.length
     over = true
     synced = localStorage.synced = Date.now()
     const text = tally(out.games, host), errors = out.games.flatMap(g => g.errors), notes = out.games.flatMap(g => g.notes)
-    const skipped = quiet ? [] : out.skipped.map(id => `${gameName(id)} has a mods folder on only one of the two. Start it once on the other.`)
+    const skipped = quiet ? [] : [
+      ...out.skipped.map(id => `${gameName(id)} has a mods folder on only one of the two. Start it once on the other.`),
+      ...new Set(out.games.map(g => g.plugins_off).filter(Boolean)),
+      ...left.length ? [`${plural(left.length, 'plugin')} not synced`] : [],
+    ]
     if (text) await load()
-    if (text || !quiet) (job ??= notice()).set({ kind: 'good', icon: 'sync', title: text ? `Synced with ${host}` : `Already the same as ${host}`, text: [text, ...skipped, ...notes].filter(Boolean).join('\n') })
+    if (text || !quiet) (job ??= notice()).set({ kind: 'good', icon: 'sync', title: text || left.length ? `Synced with ${host}` : `Already the same as ${host}`, text: [text, ...skipped, ...notes].filter(Boolean).join('\n') })
     else job?.close()
+    if (out.launch) askLaunch(out.launch)
     if (errors.length) notice().set({ kind: 'bad', title: `${plural(errors.length, 'mod')} didn't sync`, text: errors.join('\n') })
   } catch (e) {
     over = true
@@ -1102,6 +1127,40 @@ function askSync(reports, host) {
     el('div.rows', {}, reports.map(r => el('div.row', {}, el('span', {}, el('b', {}, games.find(g => g.id === r.game).name), el('small', {}, [tally([r], host) || 'Already the same', r.bytes && size(r.bytes)].filter(Boolean).join(' · ')))))),
     el('p', {}, `Where both have a different version of a mod, the one on ${host} is kept and the other goes to the trash.`),
     el('footer', {}, el('button.quiet', { onclick: () => done(null) }, 'Not now'), el('button.main', { autofocus: true, onclick: () => done(true) }, 'Sync')),
+  ])
+}
+
+/** What two passes of one sync did, together. */
+function together(first, then) {
+  const games = then.games.map(g => {
+    const was = first.games.find(f => f.game === g.game)
+    const all = ['got', 'sent', 'removed_here', 'removed_there'].map(k => [k, [...was?.[k] ?? [], ...g[k]]])
+    // What went wrong the first time usually goes wrong again.
+    const once = ['notes', 'errors'].map(k => [k, [...new Set([...was?.[k] ?? [], ...g[k]])]])
+    return { ...g, ...Object.fromEntries([...all, ...once]), sets: g.sets || was?.sets }
+  })
+  return { ...then, games, launch: then.launch ?? first.launch }
+}
+
+/** Says once that plugins are waiting, not every time it looks. */
+function tellWaiting(plugins) {
+  const ids = plugins.map(p => p.id).sort().join()
+  if (localStorage.waiting === ids) return
+  localStorage.waiting = ids
+  notice().set({ kind: 'good', slow: true, icon: 'plugins', title: `${plural(plugins.length, 'plugin')} to sync`, text: 'Press ⇄, then Sync now, to see them.' })
+}
+
+function askPlugins(reports, host) {
+  const does = { get: `Copy to this ${here()}`, send: `Copy to ${host}`, drophere: `Delete here, as on ${host}`, dropthere: `Delete on ${host}, as here` }
+  const picked = new Set(reports.flatMap(r => r.plugins.map(p => p.id)))
+  const rows = reports.flatMap(r => r.plugins.map(p => el('label.row', {},
+    el('input', { type: 'checkbox', checked: true, onchange() { this.checked ? picked.add(p.id) : picked.delete(p.id) } }),
+    el('span', {}, el('b', { title: p.name }, p.name), el('small', {}, [games.find(g => g.id === r.game).name, does[p.step], size(p.size)].join(' · '))))))
+  return question(done => [
+    el('h2', {}, 'Sync plugins?'),
+    el('div.rows', {}, rows),
+    el('p', {}, 'Plugins are programs that run with the game. Tick only what you know the source of.'),
+    el('footer', {}, el('button.quiet', { autofocus: true, onclick: () => done(null) }, 'Not now'), el('button.main', { onclick: () => done([...picked]) }, 'Sync ticked')),
   ])
 }
 
@@ -1266,6 +1325,7 @@ on('served', async s => {
   await load()
   const n = [s.got.length && `${plural(s.got.length, 'mod')} came in`, s.sent.length && `${plural(s.sent.length, 'mod')} went out`, s.removed.length && `${s.removed.length} deleted`, s.sets && 'mod sets updated']
   notice().set({ kind: 'good', icon: 'sync', title: `${s.who} synced`, text: [n.filter(Boolean).join(', '), ...s.notes].join('\n') })
+  if (s.launch) askLaunch(s.launch)
 })
 
 window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {

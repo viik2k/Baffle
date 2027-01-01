@@ -7,6 +7,11 @@
 //! each side commits to its half before it sees the other's, so someone in the middle gets one
 //! guess in a million.
 
+mod plugins;
+
+pub use plugins::Pending;
+
+use crate::mods::game::{self, Parcel};
 use crate::mods::sync::{self, Base, Hashes, STOPPED, Staging, Step, Unit, Units, hex};
 use crate::mods::{R, busy};
 use crate::sets::{self, Sets};
@@ -76,6 +81,10 @@ pub trait Device: Send + Sync {
     fn add_client(&self, peer: Peer);
     fn games(&self) -> Vec<&'static str>;
     fn folder(&self, game: &str) -> R<PathBuf>;
+    /// Whether the mods in the game's own folder sync too.
+    fn plugins(&self) -> bool;
+    /// The folder a game is installed in.
+    fn game_folder(&self, game: &str) -> R<PathBuf>;
     /// Where to keep hashes and what was synced.
     fn store(&self) -> PathBuf;
     /// Held during a sync, so there is one at a time.
@@ -92,6 +101,11 @@ pub struct Served {
     /// Mod sets changed here.
     pub sets: bool,
     pub notes: Vec<String>,
+    /// What Steam's launch options have to say, for a plugin that arrived here.
+    pub launch: Option<String>,
+    /// The files of the plugins that arrived.
+    #[serde(skip)]
+    placed: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,6 +129,15 @@ enum Msg {
     /// The client's mod sets, and what both had last time. Answered with what both have now.
     Sets { game: String, sets: Sets, base: Sets },
     SetsAre(Sets),
+    /// The mods in the game's own folder. Answered with them, or with why they don't sync.
+    Plugins { game: String },
+    PluginList { folder: String, units: Vec<Unit> },
+    /// Answered with the parcel and then the files' bytes.
+    GetPlugin { game: String, key: String },
+    Parcel(Parcel),
+    /// Followed by the files' bytes.
+    PutPlugin { game: String, parcel: Parcel },
+    DropPlugin { game: String, key: String },
     Ok,
     Err(String),
 }
@@ -570,6 +593,10 @@ pub struct Report {
     pub bytes: u64,
     pub errors: Vec<String>,
     pub notes: Vec<String>,
+    /// Plugins that are waiting to be approved.
+    pub plugins: Vec<Pending>,
+    /// Why plugins stayed as they are, when they're meant to sync.
+    pub plugins_off: Option<String>,
 }
 
 #[derive(Serialize, Default, Debug)]
@@ -580,9 +607,11 @@ pub struct Synced {
     pub games: Vec<Report>,
     /// Games only one of the devices has a mods folder for.
     pub skipped: Vec<String>,
+    /// What Steam's launch options have to say, for a plugin that arrived.
+    pub launch: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 struct Last {
     host: String,
     here: String,
@@ -590,12 +619,28 @@ struct Last {
     units: Base,
     #[serde(default)]
     sets: Sets,
+    #[serde(default)]
+    plugins: plugins::Remembered,
 }
 
-struct Job { game: String, shelf: Shelf, host: Units, there: String, last: Option<Base>, sets: Sets, steps: Vec<(String, Step)>, file: PathBuf }
+struct Job {
+    game: String,
+    shelf: Shelf,
+    host: Units,
+    there: String,
+    last: Option<Base>,
+    sets: Sets,
+    steps: Vec<(String, Step)>,
+    file: PathBuf,
+    /// None when plugins don't sync this time, and then what was remembered is kept.
+    plugins: Option<plugins::Compared>,
+    remembered: plugins::Remembered,
+    plugins_off: Option<String>,
+}
 
-/// Makes the mods of this device and the host the same.
-pub fn sync(dev: &dyn Device, host: &mut Peer, sure: bool, tell: &dyn Fn(Progress) -> bool) -> R<Synced> {
+/// Makes the mods of this device and the host the same. `approved` holds the plugin changes that
+/// may be made, by the ids an earlier sync gave them.
+pub fn sync(dev: &dyn Device, host: &mut Peer, sure: bool, approved: &[String], tell: &dyn Fn(Progress) -> bool) -> R<Synced> {
     let Ok(_one) = dev.syncing().try_lock() else { return Err("A sync is already running".into()) };
     let mut wire = reach(dev, host)?;
     let gone = |e: io::Error| if e.kind() == ErrorKind::Interrupted { STOPPED.to_owned() } else { format!("{} ({})", lost(&e), host.name) };
@@ -638,13 +683,19 @@ pub fn sync(dev: &dyn Device, host: &mut Peer, sure: bool, tell: &dyn Fn(Progres
         // What was synced before only counts for the same two folders. An empty one is more often
         // a fresh install or a missing drive than someone deleting everything, so then nothing
         // gets deleted on the other device either.
-        let (last, sets) = load::<Last>(&file)
-            .filter(|l| (&l.host, &l.here, &l.there) == (&host.key, &shelf.id, &there) && !shelf.units.is_empty() && !units.is_empty())
-            .map(|l| (Some(l.units), l.sets))
-            .unwrap_or_default();
+        let previous = load::<Last>(&file).filter(|l| l.host == host.key).unwrap_or_default();
+        let same = (&previous.here, &previous.there) == (&shelf.id, &there) && !shelf.units.is_empty() && !units.is_empty();
+        let (last, sets) = if same { (Some(previous.units), previous.sets) } else { Default::default() };
         let steps = sync::plan(&shelf.units, &units, last.as_ref());
         out.ask |= last.is_none() && !steps.is_empty() && !sure;
-        jobs.push(Job { game: game.into(), shelf, host: units, there, last, sets, steps, file });
+        let (mut compared, mut plugins_off) = (None, None);
+        if dev.plugins() {
+            match plugins::Compared::new(&mut wire, dev, game, &previous.plugins).map_err(gone)? {
+                Ok(c) => compared = Some(c),
+                Err(why) => plugins_off = Some(why),
+            }
+        }
+        jobs.push(Job { game: game.into(), shelf, host: units, there, last, sets, steps, file, plugins: compared, remembered: previous.plugins, plugins_off });
     }
 
     let mut total = 0;
@@ -658,6 +709,11 @@ pub fn sync(dev: &dyn Device, host: &mut Peer, sure: bool, tell: &dyn Fn(Progres
                 match step { Step::Get => &mut r.got, Step::Send => &mut r.sent, Step::DropHere => &mut r.removed_here, Step::DropThere => &mut r.removed_there }.push(u.name());
             }
         }
+        if let Some(p) = &j.plugins {
+            r.plugins = p.waiting(approved);
+            total += p.bytes(approved);
+        }
+        r.plugins_off = j.plugins_off.clone();
         total += r.bytes;
         out.games.push(r);
     }
@@ -666,14 +722,16 @@ pub fn sync(dev: &dyn Device, host: &mut Peer, sure: bool, tell: &dyn Fn(Progres
     }
 
     let done = Cell::new(0);
+    let mut placed = vec![];
     for (mut j, r) in jobs.into_iter().zip(&mut out.games) {
         // Until it's done, a step counts as failed.
         let mut failed: BTreeSet<_> = j.steps.iter().map(|s| s.0.clone()).collect();
         let game = j.game.clone();
-        let result = run(&mut wire, &mut j, r, &mut failed, &|name, n| {
+        let progress = |name: &str, n| {
             done.set(done.get() + n);
             tell(Progress { checking: false, game: game.clone(), name: name.into(), done: done.get(), total })
-        });
+        };
+        let result = run(&mut wire, &mut j, r, &mut failed, &progress);
         let units = sync::base(&j.shelf.units, &j.host, &j.steps, &failed, j.last.as_ref());
         // The sets after the mods, and not at all when the connection is gone.
         let mut agreed = None;
@@ -682,11 +740,20 @@ pub fn sync(dev: &dyn Device, host: &mut Peer, sure: bool, tell: &dyn Fn(Progres
             Ok(())
         });
         let sets = agreed.unwrap_or(j.sets);
+        let result = result.and_then(|_| {
+            let Some(p) = &mut j.plugins else { return Ok(()) };
+            match sync::staging(&j.shelf.mods) {
+                Ok(stage) => p.run(&mut wire, approved, &stage, r, &mut placed, &progress),
+                Err(e) => { r.errors.push(e); Ok(()) }
+            }
+        });
+        let plugins = j.plugins.map_or(j.remembered, |p| p.remember());
         let saved = save(&j.shelf.file, &j.shelf.hashes)
-            .and_then(|_| save(&j.file, &Last { host: host.key.clone(), here: j.shelf.id, there: j.there, units, sets }));
+            .and_then(|_| save(&j.file, &Last { host: host.key.clone(), here: j.shelf.id, there: j.there, units, sets, plugins }));
         result.map_err(gone)?;
         saved.map_err(|e| format!("Couldn't remember what was synced: {e}"))?;
     }
+    out.launch = launch(&placed);
     Ok(out)
 }
 
@@ -702,11 +769,6 @@ fn run(wire: &mut Wire, j: &mut Job, r: &mut Report, failed: &mut BTreeSet<Strin
         let name = unit.name();
         let tick = |n| tell(&name, n);
         if !tick(0) { return Err(stopped()) }
-        let answer = |wire: &mut Wire| match wire.recv(SMALL)? {
-            Msg::Ok => Ok(Ok(None)),
-            Msg::Err(e) => Ok(Err(e)),
-            _ => Err(bad("Unexpected answer")),
-        };
         let result = match step {
             Step::Get => {
                 wire.send(&Msg::Get { game: game(), key: key.clone() })?;
@@ -756,6 +818,20 @@ fn sync_sets(wire: &mut Wire, file: &Path, game: &str, base: &Sets, r: &mut Repo
         Err(e) => { r.errors.push(e); return Ok(None) }
     }
     Ok(Some(both))
+}
+
+/// What the other side made of a file or a deletion.
+fn answer(wire: &mut Wire) -> io::Result<R<Option<String>>> {
+    match wire.recv(SMALL)? {
+        Msg::Ok => Ok(Ok(None)),
+        Msg::Err(e) => Ok(Err(e)),
+        _ => Err(bad("Unexpected answer")),
+    }
+}
+
+/// Only Proton needs to be told about a library that a plugin brings.
+fn launch(files: &[String]) -> Option<String> {
+    cfg!(target_os = "linux").then(|| game::launch_options(files.iter().map(String::as_str))).flatten()
 }
 
 // ---------------------------------------------------------------- the host's side
@@ -836,6 +912,7 @@ fn serve(dev: &dyn Device, stream: TcpStream, stop: &AtomicBool, asking: &Mutex<
             let mut served = Served::default();
             let result = serve_mods(&mut wire, dev, &peer, stop, &mut served);
             if !(served.got.is_empty() && served.sent.is_empty() && served.removed.is_empty()) || served.sets {
+                served.launch = launch(&served.placed);
                 dev.served(&peer.name, served);
             }
             match result {
@@ -851,6 +928,7 @@ fn serve_mods(wire: &mut Wire, dev: &dyn Device, peer: &Peer, stop: &AtomicBool,
     let games = dev.games().into_iter().filter(|g| dev.folder(g).is_ok()).map(String::from).collect();
     wire.send(&Msg::Games(games))?;
     let mut shelves: BTreeMap<String, Shelf> = BTreeMap::new();
+    let mut listed = plugins::Listed::new();
     let mut one = None;
     wire.patience(LISTING)?;
     let result = loop {
@@ -866,7 +944,13 @@ fn serve_mods(wire: &mut Wire, dev: &dyn Device, peer: &Peer, stop: &AtomicBool,
             }
             wire.patience(WORKING)?;
         }
-        if let Err(e) = serve_one(wire, dev, msg, &mut shelves, served) { break Err(e) }
+        let answered = match msg {
+            Msg::Plugins { .. } | Msg::GetPlugin { .. } | Msg::PutPlugin { .. } | Msg::DropPlugin { .. } => {
+                plugins::serve(wire, dev, msg, &mut listed, &shelves, served)
+            }
+            msg => serve_one(wire, dev, msg, &mut shelves, served),
+        };
+        if let Err(e) = answered { break Err(e) }
     };
     for s in shelves.values() {
         let _ = save(&s.file, &s.hashes);
@@ -874,8 +958,9 @@ fn serve_mods(wire: &mut Wire, dev: &dyn Device, peer: &Peer, stop: &AtomicBool,
     result
 }
 
+const UNLISTED: &str = "It isn't in the list any more";
+
 fn serve_one(wire: &mut Wire, dev: &dyn Device, msg: Msg, shelves: &mut BTreeMap<String, Shelf>, served: &mut Served) -> io::Result<()> {
-    const UNLISTED: &str = "It isn't in the list any more";
     let result = match msg {
         Msg::List { game } => {
             let Some(id) = dev.games().into_iter().find(|g| *g == game) else { return wire.send(&Msg::Err("Unknown game".into())) };

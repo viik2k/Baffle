@@ -173,6 +173,27 @@ fn a_packed_track_is_the_same_as_its_folder() {
 }
 
 #[test]
+fn a_plugin_from_another_device_stays_in_the_game_folder() {
+    let parcel = |name: &str, files: &[&str]| game::Parcel {
+        unit: sync::Unit {
+            rel: name.into(),
+            enabled: true,
+            files: files.iter().map(|f| sync::Entry::new(f.to_string(), 1, String::new(), PathBuf::new())).collect(),
+        },
+        installed: vec![String::new(); files.len()],
+    };
+    assert!(parcel("Cam", &["plugins/Cam64.dlo", "dxgi.dll"]).check().is_ok());
+    for bad in ["../x.dll", "plugins/../../x.dll", "/x.dll", "C:/x.dll", "plugins\\x.dll", ".baffle/Other.json", ".Baffle/x", "con.dll", ""] {
+        assert!(parcel("Cam", &[bad]).check().is_err(), "{bad}");
+    }
+    for bad in ["../Cam", "a/b", ".hidden", ""] {
+        assert!(parcel(bad, &["x.dll"]).check().is_err(), "{bad}");
+    }
+    assert!(parcel("Cam", &[]).check().is_err());
+    assert!(parcel("Cam", &["a.dll", "A.dll"]).check().is_err());
+}
+
+#[test]
 fn asks_where_paints_and_locked_packages_go() {
     let t = tree(&["mods/bikes/KTM.pkz"]);
     let zip = archive(&t, "paint.zip", &["red.pnt", "preview.jpg"]);

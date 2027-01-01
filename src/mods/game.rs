@@ -21,6 +21,9 @@ struct Receipt {
     /// Folders that weren't there before. What the mod writes in them later goes with it.
     #[serde(default)]
     dirs: Vec<String>,
+    /// Copied into the game by hand, and given a receipt when it was switched off.
+    #[serde(default)]
+    by_hand: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -30,6 +33,10 @@ struct Placed {
     size: u64,
     /// Nanoseconds since 1970.
     modified: u64,
+    /// SHA-256 as it was installed. A sync compares this, so settings that a plugin rewrites don't
+    /// make it another version. Empty for what an older Baffle installed, until a sync fills it in.
+    #[serde(default)]
+    hash: String,
 }
 
 struct Mod {
@@ -62,7 +69,7 @@ fn receipt_file(stock: &Path, name: &str) -> PathBuf {
 }
 fn placed(rel: &str, path: &Path) -> Placed {
     let (size, modified) = sync::stamp(path).unwrap_or_default();
-    Placed { rel: rel.to_owned(), size, modified }
+    Placed { rel: rel.to_owned(), size, modified, hash: String::new() }
 }
 
 /// Whether a file that's in the way came with the game.
@@ -105,7 +112,7 @@ fn all(stock: &Path) -> Vec<Mod> {
         .map(|p| {
             let taken = |n: &str| out.iter().any(|m| m.receipt.name.eq_ignore_ascii_case(n));
             let name = Some(name_of(std::iter::once(p.as_path()), &stem(&p))).filter(|n| !taken(n)).unwrap_or_else(|| file_name(&p));
-            let receipt = Receipt { name, added: since(&p), files: vec![placed(&rel(&p), &p)], dirs: vec![] };
+            let receipt = Receipt { name, added: since(&p), files: vec![placed(&rel(&p), &p)], dirs: vec![], by_hand: true };
             Mod { receipt, enabled: true, saved: false }
         }).collect::<Vec<_>>();
     out.extend(by_hand);
@@ -238,7 +245,7 @@ pub fn install(stock: &Path, name: &str, files: &[(PathBuf, PathBuf)], label: &s
     let mut all = all(stock);
     let files: Vec<_> = files.iter().map(|(from, to)| (from, slashes(resolve(stock, to).strip_prefix(stock).unwrap_or(to)))).collect();
     let new = |rel: &str| files.iter().any(|(_, r)| r.eq_ignore_ascii_case(rel));
-    let mut r = Receipt { name: name.to_owned(), added: now(), files: vec![], dirs: vec![] };
+    let mut r = Receipt { name: name.to_owned(), added: now(), files: vec![], dirs: vec![], by_hand: false };
 
     // The version that's here now.
     if let Some(i) = all.iter().position(|m| m.saved && m.receipt.name.eq_ignore_ascii_case(name)) {
@@ -278,7 +285,7 @@ pub fn install(stock: &Path, name: &str, files: &[(PathBuf, PathBuf)], label: &s
         // Often another drive than the one it was unpacked on.
         let here = c.fresh.0.join(n.to_string());
         fs::rename(from, &here).or_else(|_| fs::copy(from, &here).map(|_| ())).map_err(|e| format!("Couldn't copy {rel} to the game's folder: {e}"))?;
-        r.files.push(placed(rel, &here));
+        r.files.push(Placed { hash: sync::hash_file(&here).unwrap_or_default(), ..placed(rel, &here) });
         let top = Path::new(rel).ancestors().skip(1).filter(|a| !a.as_os_str().is_empty() && !stock.join(a).exists()).last();
         if let Some(top) = top.map(slashes) && !r.dirs.contains(&top) { r.dirs.push(top) }
         c.moves.push((here, stock.join(rel)));
@@ -401,6 +408,144 @@ fn tidy(stock: &Path, m: &Mod) {
     for d in &m.receipt.dirs {
         remove_empty(&resolve(stock, Path::new(d)));
     }
+}
+
+// ---------------------------------------------------------------- syncing
+
+/// Tells this game folder from a reinstalled one. A sync only takes a missing mod as deleted when
+/// the folder is still the one it saw last time.
+pub fn folder_id(stock: &Path) -> String {
+    let file = stock.join(DIR).join("id");
+    fs::read_to_string(&file).ok().filter(|id| !id.is_empty()).unwrap_or_else(|| {
+        let made = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let id = format!("{made:x}");
+        let _ = fs::create_dir_all(stock.join(DIR));
+        let _ = fs::write(&file, &id);
+        id
+    })
+}
+
+/// A mod on its way to another device. `unit` has each file as it is now, `installed` the hash
+/// each had when it was installed, which is what versions are compared by.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Parcel {
+    pub unit: sync::Unit,
+    pub installed: Vec<String>,
+}
+
+impl Parcel {
+    /// The same as the digest of this mod in `units`.
+    pub fn version(&self) -> String {
+        let mut unit = self.unit.clone();
+        unit.files.iter_mut().zip(&self.installed).for_each(|(f, hash)| f.hash = hash.clone());
+        unit.digest()
+    }
+
+    /// What another device sends is checked before any of it is used as a path.
+    pub fn check(&self) -> R<()> {
+        let mut seen = BTreeSet::new();
+        let place = |rel: &str| {
+            let parts: Vec<_> = rel.split('/').collect();
+            parts.iter().all(|p| sync::portable_name(p)) && !parts[0].eq_ignore_ascii_case(DIR)
+        };
+        let ok = sync::portable_name(&self.unit.rel) && !self.unit.rel.starts_with('.')
+            && !self.unit.files.is_empty() && self.unit.files.len() == self.installed.len()
+            && self.unit.files.iter().all(|f| place(&f.rel) && seen.insert(f.rel.to_lowercase()));
+        ok.then_some(()).ok_or_else(|| format!("{:?} isn't a mod Baffle can take", self.unit.rel))
+    }
+}
+
+/// The mods Baffle put in the game's folder, by lowercase name. Plugins copied in by hand stay
+/// where they are, even once switching one off has given it a receipt.
+pub fn units(stock: &Path) -> sync::Units {
+    all(stock).into_iter().filter(|m| m.saved && !m.receipt.by_hand).map(|mut m| {
+        let paths: Vec<_> = m.receipt.files.iter().map(|f| m.at(stock, &f.rel)).collect();
+        let mut learned = false;
+        for (f, path) in m.receipt.files.iter_mut().zip(&paths).filter(|(f, _)| f.hash.is_empty()) {
+            let Ok(hash) = sync::hash_file(path) else { continue };
+            f.hash = hash;
+            learned = true;
+        }
+        if learned {
+            let _ = write_receipt(stock, &m.receipt);
+        }
+        let files = m.receipt.files.iter().zip(paths).map(|(f, path)| sync::Entry::new(f.rel.clone(), f.size, f.hash.clone(), path)).collect();
+        (m.receipt.name.to_lowercase(), sync::Unit { rel: m.receipt.name, enabled: m.enabled, files })
+    }).collect()
+}
+
+fn write_receipt(stock: &Path, r: &Receipt) -> std::io::Result<()> {
+    let file = receipt_file(stock, &r.name);
+    let new = file.with_extension("new");
+    fs::write(&new, serde_json::to_vec_pretty(r)?)?;
+    fs::rename(new, file)
+}
+
+/// The files of a mod as they are now, ready to send.
+pub fn parcel(stock: &Path, key: &str) -> R<Parcel> {
+    let mut unit = units(stock).remove(key).ok_or_else(|| format!("{key} is no longer there"))?;
+    let installed = unit.files.iter().map(|f| f.hash.clone()).collect();
+    for f in &mut unit.files {
+        let missing = |_| format!("{} is missing {}. Install it again.", unit.rel, f.rel);
+        f.size = sync::stamp(&f.path).map_err(missing)?.0;
+        f.hash = sync::hash_file(&f.path).map_err(missing)?;
+    }
+    Ok(Parcel { unit, installed })
+}
+
+/// Puts a mod from another device in place, from files in `stage` that are complete and checked.
+/// `was` is the version that was here when the two were compared. Returns what the user should
+/// know about it.
+pub fn receive(stock: &Path, parcel: &Parcel, stage: &sync::Staging, was: Option<&str>) -> R<Option<String>> {
+    parcel.check()?;
+    let _lock = busy();
+    let name = &parcel.unit.rel;
+    let old = units(stock).remove(&name.to_lowercase());
+    if old.as_ref().map(sync::Unit::digest).as_deref() != was {
+        return Err(format!("{name} was changed during the sync. The next one picks it up."));
+    }
+    let files: Vec<_> = parcel.unit.files.iter().enumerate().map(|(n, f)| (stage.file(n), PathBuf::from(&f.rel))).collect();
+    let ours = |rel: &str| old.iter().flat_map(|o| &o.files).any(|f| f.rel.eq_ignore_ascii_case(rel));
+    if let Some(rel) = files.iter().map(|(_, to)| slashes(to)).find(|rel| has_ext(Path::new(rel), "exe") && !ours(rel) && resolve(stock, Path::new(rel)).exists()) {
+        return Err(format!("{name} wants to replace {rel}, which Baffle doesn't do"));
+    }
+    // Only the version it replaces may be in the way. Anything else is for the user to sort out.
+    let own = old.as_ref().map(|o| format!("{PREFIX}{}", o.rel));
+    if let Some(other) = conflicts(stock, name, &files).into_iter().find(|c| !own.as_ref().is_some_and(|own| c.eq_ignore_ascii_case(own))) {
+        let other = other.strip_prefix(PREFIX).unwrap_or(&other);
+        return Err(format!("{name} clashes with {other}, which is already here. Install it by hand."));
+    }
+    // On or off is up to this device. A mod that's new here starts the way it is on the other one.
+    let enabled = old.as_ref().map_or(parcel.unit.enabled, |o| o.enabled);
+    let change = install(stock, name, &files, &format!("Replaced by sync, {name}"))?;
+    let mut notes = vec![];
+    if !change.originals.is_empty() {
+        notes.push(format!("{name} replaces {} of the game's own files. Switch it off to get them back.", change.originals.len()));
+    }
+    notes.extend(change.done(stock, vec![], vec![])?);
+
+    // Remember what the other device compares by, not what the files are today.
+    let mut m = find(stock, old.as_ref().map_or(name, |o| &o.rel))?;
+    for (f, hash) in parcel.unit.files.iter().zip(&parcel.installed) {
+        if let Some(placed) = m.receipt.files.iter_mut().find(|p| p.rel.eq_ignore_ascii_case(&f.rel)) {
+            placed.hash = hash.clone();
+        }
+    }
+    write_receipt(stock, &m.receipt).map_err(|e| format!("Can't write to the game's folder: {e}"))?;
+    if !enabled {
+        set_enabled(stock, &m.receipt.name, false)?;
+    }
+    Ok((!notes.is_empty()).then(|| notes.join("\n")))
+}
+
+/// Takes out a mod that was deleted on the other device, if it's still the version it was.
+pub fn delete(stock: &Path, key: &str, was: &str) -> R<()> {
+    let _lock = busy();
+    let unit = units(stock).remove(key).ok_or_else(|| format!("{key} is no longer there"))?;
+    if unit.digest() != was {
+        return Err(format!("{} was changed during the sync. The next one picks it up.", unit.rel));
+    }
+    remove(stock, &unit.rel).map(|_| ())
 }
 
 fn now() -> u64 {

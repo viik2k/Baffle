@@ -542,7 +542,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             status, set_enabled, set_all, remove, restore, doubles, save_set, install, forget_unpacked, downloads, find_imports, pick_import, import_mods, stop_import, pick_files, pick_folder, open, find_update, install_update,
-            devices::devices, devices::set_hosting, devices::set_by_hand, devices::forget, devices::find_hosts, devices::pair,
+            devices::devices, devices::set_hosting, devices::set_by_hand, devices::set_plugins, devices::forget, devices::find_hosts, devices::pair,
             devices::pair_answer, devices::sync, devices::stop_sync, devices::add_to_steam
         ])
         .build(tauri::generate_context!())
