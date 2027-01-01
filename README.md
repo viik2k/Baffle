@@ -70,6 +70,9 @@ The Deck then shows what would be copied, and copies it when you agree. After th
 - If a mods folder turns up empty or somewhere else, nothing is deleted. Baffle asks first, as if it was the first time.
 - Plugins and other mods in the game's own folder aren't synced. Install those on each.
 - Switching mods on and off stays separate, so the Deck can run fewer of them.
+- Mod sets go both ways too. Deleting one deletes it on both, and if a set changed on both, the host's version wins.
+
+Both devices need the same version of the sync, so update both when Baffle says they differ.
 
 It works between any two devices, not only with a Deck. Everything is encrypted, and only devices you said yes to get in.
 
@@ -97,6 +100,7 @@ Needs Rust and `bsdtar`. On Linux also the WebKitGTK 4.1 development package. A 
 - `src/main.rs`: finds the games, updates, and the commands the UI calls.
 - `src/mods/import.rs`: finds mods in other places and brings them in.
 - `src/mods/sync.rs`: compares the mods of two devices and puts what arrives in place.
+- `src/sets.rs`: saves mod sets, and merges those of two devices.
 - `src/link.rs`: finding, pairing with and talking to the other device.
 - `src/devices.rs`: remembers devices, spots a Steam Deck, and the commands for both.
 - `src/shortcuts.rs`: the menu entry and desktop icon on Linux.

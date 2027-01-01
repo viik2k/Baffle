@@ -384,10 +384,25 @@ function doubleRow(g, m) {
 
 // ---------------------------------------------------------------- mod sets
 
-// By game: [{ name, mods: { key: on or off } }]
-const allSets = () => JSON.parse(localStorage.sets ?? '{}')
-const setsOf = id => allSets()[id] ?? []
-const keepSets = (id, sets) => localStorage.sets = JSON.stringify({ ...allSets(), [id]: sets.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })) })
+/** A game's sets, as [{ name, mods: { key: on or off } }] by name. */
+const setsOf = id => Object.entries(games.find(g => g.id === id).sets)
+  .map(([name, mods]) => ({ name, mods }))
+  .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+
+/** Saves a set, or with no `mods` deletes it. */
+async function keepSet(id, name, mods = null) {
+  await invoke('save_set', { game: id, name, mods })
+  await load()
+  autoSync(true)
+}
+
+/** Sets used to be kept by the web view, where a sync can't get at them. Moves them over once. */
+async function moveSets() {
+  for (const [game, sets] of Object.entries(JSON.parse(localStorage.sets ?? '{}'))) {
+    for (const { name, mods } of sets) await invoke('save_set', { game, name, mods })
+  }
+  delete localStorage.sets
+}
 const isOn = (g, want) => ![true, false].some(on => wrongIn(g, want, on).length)
 
 function useSet({ name, mods }) {
@@ -403,11 +418,11 @@ const setsSheet = () => question(done => {
   const input = el('input', { type: 'text', maxLength: 30, placeholder: 'Name, like Race night', ariaLabel: 'Name of the set', spellcheck: false, oninput: () => label() })
   const save = el('button', { type: 'submit' })
   const label = () => { save.textContent = setsOf(g.id).some(s => s.name === input.value.trim()) ? 'Replace' : 'Save' }
-  const form = el('form.field', { onsubmit(e) {
+  const form = el('form.field', { async onsubmit(e) {
     e.preventDefault()
     const name = input.value.trim(), mods = Object.fromEntries(whatsOn(g))
     if (!name) return input.focus()
-    try { keepSets(g.id, [...setsOf(g.id).filter(s => s.name !== name), { name, mods }]) } catch { return oops('There\'s no room to save it') }
+    try { await keepSet(g.id, name, mods) } catch (e) { return oops(e) }
     done(null)
     notice().set({ kind: 'good', title: `Saved “${name}”`, text: `Press ⋯ to switch to it. ${plural(Object.values(mods).filter(Boolean).length, 'mod')} on.` })
   } }, input, save)
@@ -417,12 +432,12 @@ const setsSheet = () => question(done => {
       return el('div.row', {},
         el('span', {}, el('b', { title: s.name }, s.name), el('small', {}, [`${on} on, ${states.length - on} off`, isOn(g, new Map(Object.entries(s.mods))) && 'On now'].filter(Boolean).join(' · '))),
         el('button', { ariaLabel: `Use ${s.name}`, onclick: () => { done(null); useSet(s) } }, 'Use'),
-        el('button.icon', { ariaLabel: `Delete ${s.name}`, onclick() {
-          keepSets(g.id, setsOf(g.id).filter(o => o.name !== s.name))
+        el('button.icon', { ariaLabel: `Delete ${s.name}`, async onclick() {
+          try { await keepSet(g.id, s.name) } catch (e) { return oops(e) }
           draw()
           input.focus()
           const job = notice()
-          job.set({ kind: 'good', slow: true, title: `Deleted “${s.name}”`, undo() { keepSets(g.id, [...setsOf(g.id).filter(o => o.name !== s.name), s]); draw(); job.close() } })
+          job.set({ kind: 'good', slow: true, title: `Deleted “${s.name}”`, undo() { keepSet(g.id, s.name, s.mods).then(() => { draw(); job.close() }, oops) } })
         } }, icon('trash')))
     }))
     label()
@@ -1025,7 +1040,8 @@ function endPair() {
 function tally(games, host) {
   const n = key => games.reduce((sum, g) => sum + g[key].length, 0)
   const got = n('got'), sent = n('sent'), gone = n('removed_here') + n('removed_there')
-  return [got && `${plural(got, 'mod')} to this ${here()}`, sent && `${got ? sent : plural(sent, 'mod')} to ${host}`, gone && `${gone} deleted`].filter(Boolean).join(', ')
+  const sets = games.some(g => g.sets) && 'mod sets updated'
+  return [got && `${plural(got, 'mod')} to this ${here()}`, sent && `${got ? sent : plural(sent, 'mod')} to ${host}`, gone && `${gone} deleted`, sets].filter(Boolean).join(', ')
 }
 
 let syncing = false, synced = 0
@@ -1248,7 +1264,7 @@ on('devices', () => {
 })
 on('served', async s => {
   await load()
-  const n = [s.got.length && `${plural(s.got.length, 'mod')} came in`, s.sent.length && `${plural(s.sent.length, 'mod')} went out`, s.removed.length && `${s.removed.length} deleted`]
+  const n = [s.got.length && `${plural(s.got.length, 'mod')} came in`, s.sent.length && `${plural(s.sent.length, 'mod')} went out`, s.removed.length && `${s.removed.length} deleted`, s.sets && 'mod sets updated']
   notice().set({ kind: 'good', icon: 'sync', title: `${s.who} synced`, text: [n.filter(Boolean).join(', '), ...s.notes].join('\n') })
 })
 
@@ -1260,6 +1276,7 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
 
 $('#notices').showPopover()
 await loadDevices().catch(console.warn)
+await moveSets().catch(oops)
 await load().catch(e => oops(e))
 $('#games').append(...games.map(g => el('button', { 'data-id': g.id, onclick: () => show(g.id) }, g.name)))
 $('#art').append(...games.map((g, i) => el('img', { alt: '', 'data-game': g.id, style: `--from: ${i ? 5 : -5}%`, onerror() { this.remove() }, src: convertFileSrc(`hero/${g.id}`, 'art') })))

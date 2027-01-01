@@ -130,7 +130,7 @@ impl Device for App {
         need_mods(&self.0, game)
     }
     fn store(&self) -> PathBuf {
-        self.0.path().app_data_dir().unwrap_or_default()
+        crate::store(&self.0)
     }
     fn syncing(&self) -> &Mutex<()> {
         &self.0.state::<Devices>().inner().syncing

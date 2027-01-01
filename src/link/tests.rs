@@ -140,6 +140,40 @@ fn both_end_up_the_same_and_stay_so() {
 }
 
 #[test]
+fn mod_sets_go_both_ways() {
+    let p = two("sets", true, true);
+    let mut peer = p.connect().unwrap();
+    write(&p.pc, "mods/bikes/A.pkz", "a");
+    let file = |d: &Fake| crate::sets::file(&d.store(), "gp");
+    let save = |d: &Fake, name: &str, on: bool| {
+        crate::sets::update(&file(d), |s| { s.insert(name.into(), [("bikes/A.pkz".to_owned(), on)].into()); }).unwrap();
+    };
+    let names = |d: &Fake| crate::sets::read(&file(d)).unwrap().into_keys().collect::<Vec<_>>();
+
+    save(&p.pc, "Race night", true);
+    save(&p.deck, "Practice", false);
+    let out = p.sync(&mut peer);
+    assert!(out.games[0].sets && out.games[0].errors.is_empty(), "{out:?}");
+    assert_eq!((names(&p.pc), names(&p.deck)), (vec!["Practice".into(), "Race night".into()], vec!["Practice".to_owned(), "Race night".to_owned()]));
+    assert!(p.pc.served.lock().unwrap()[0].sets);
+
+    // Deleted on one, changed on the other: both follow.
+    crate::sets::update(&file(&p.deck), |s| { s.remove("Race night"); }).unwrap();
+    save(&p.pc, "Practice", true);
+    let out = p.sync(&mut peer);
+    assert!(out.games[0].sets, "{out:?}");
+    assert_eq!(names(&p.pc), ["Practice"]);
+    assert_eq!(crate::sets::read(&file(&p.pc)).unwrap(), crate::sets::read(&file(&p.deck)).unwrap());
+    assert!(!p.sync(&mut peer).games[0].sets);
+
+    // A file that can't be read doesn't delete anything on the other one.
+    fs::write(file(&p.deck), "half a fi").unwrap();
+    let out = p.sync(&mut peer);
+    assert!(out.games[0].errors[0].contains("mod sets"), "{out:?}");
+    assert_eq!(names(&p.pc), ["Practice"]);
+}
+
+#[test]
 fn an_empty_folder_deletes_nothing() {
     let p = two("empty", true, true);
     let mut peer = p.connect().unwrap();

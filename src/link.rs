@@ -9,6 +9,7 @@
 
 use crate::mods::sync::{self, Base, Hashes, STOPPED, Staging, Step, Unit, Units, hex};
 use crate::mods::{R, busy};
+use crate::sets::{self, Sets};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use snow::TransportState;
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 47829;
 const NOISE: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 /// Sent first, in the clear. The last byte goes up when the messages change.
-const HELLO: [u8; 8] = *b"baffle\0\x01";
+const HELLO: [u8; 8] = *b"baffle\0\x02";
 const PROBE: &[u8] = b"baffle?";
 /// The most a Noise message can carry.
 const CHUNK: usize = 65535 - 16;
@@ -88,6 +89,8 @@ pub struct Served {
     pub got: Vec<String>,
     pub sent: Vec<String>,
     pub removed: Vec<String>,
+    /// Mod sets changed here.
+    pub sets: bool,
     pub notes: Vec<String>,
 }
 
@@ -109,6 +112,9 @@ enum Msg {
     /// Followed by the files' bytes.
     Put { game: String, unit: Unit },
     Drop { game: String, key: String },
+    /// The client's mod sets, and what both had last time. Answered with what both have now.
+    Sets { game: String, sets: Sets, base: Sets },
+    SetsAre(Sets),
     Ok,
     Err(String),
 }
@@ -558,6 +564,8 @@ pub struct Report {
     pub sent: Vec<String>,
     pub removed_here: Vec<String>,
     pub removed_there: Vec<String>,
+    /// Mod sets changed on this device.
+    pub sets: bool,
     /// Bytes to copy.
     pub bytes: u64,
     pub errors: Vec<String>,
@@ -580,9 +588,11 @@ struct Last {
     here: String,
     there: String,
     units: Base,
+    #[serde(default)]
+    sets: Sets,
 }
 
-struct Job { game: String, shelf: Shelf, host: Units, there: String, last: Option<Base>, steps: Vec<(String, Step)>, file: PathBuf }
+struct Job { game: String, shelf: Shelf, host: Units, there: String, last: Option<Base>, sets: Sets, steps: Vec<(String, Step)>, file: PathBuf }
 
 /// Makes the mods of this device and the host the same.
 pub fn sync(dev: &dyn Device, host: &mut Peer, sure: bool, tell: &dyn Fn(Progress) -> bool) -> R<Synced> {
@@ -628,12 +638,13 @@ pub fn sync(dev: &dyn Device, host: &mut Peer, sure: bool, tell: &dyn Fn(Progres
         // What was synced before only counts for the same two folders. An empty one is more often
         // a fresh install or a missing drive than someone deleting everything, so then nothing
         // gets deleted on the other device either.
-        let last = load::<Last>(&file)
+        let (last, sets) = load::<Last>(&file)
             .filter(|l| (&l.host, &l.here, &l.there) == (&host.key, &shelf.id, &there) && !shelf.units.is_empty() && !units.is_empty())
-            .map(|l| l.units);
+            .map(|l| (Some(l.units), l.sets))
+            .unwrap_or_default();
         let steps = sync::plan(&shelf.units, &units, last.as_ref());
         out.ask |= last.is_none() && !steps.is_empty() && !sure;
-        jobs.push(Job { game: game.into(), shelf, host: units, there, last, steps, file });
+        jobs.push(Job { game: game.into(), shelf, host: units, there, last, sets, steps, file });
     }
 
     let mut total = 0;
@@ -664,8 +675,15 @@ pub fn sync(dev: &dyn Device, host: &mut Peer, sure: bool, tell: &dyn Fn(Progres
             tell(Progress { checking: false, game: game.clone(), name: name.into(), done: done.get(), total })
         });
         let units = sync::base(&j.shelf.units, &j.host, &j.steps, &failed, j.last.as_ref());
+        // The sets after the mods, and not at all when the connection is gone.
+        let mut agreed = None;
+        let result = result.and_then(|_| {
+            agreed = sync_sets(&mut wire, &sets::file(&dev.store(), &j.game), &j.game, &j.sets, r)?;
+            Ok(())
+        });
+        let sets = agreed.unwrap_or(j.sets);
         let saved = save(&j.shelf.file, &j.shelf.hashes)
-            .and_then(|_| save(&j.file, &Last { host: host.key.clone(), here: j.shelf.id, there: j.there, units }));
+            .and_then(|_| save(&j.file, &Last { host: host.key.clone(), here: j.shelf.id, there: j.there, units, sets }));
         result.map_err(gone)?;
         saved.map_err(|e| format!("Couldn't remember what was synced: {e}"))?;
     }
@@ -718,6 +736,26 @@ fn run(wire: &mut Wire, j: &mut Job, r: &mut Report, failed: &mut BTreeSet<Strin
         }
     }
     Ok(())
+}
+
+/// Makes the mod sets of a game the same on both. Returns what both have, unless it went wrong.
+fn sync_sets(wire: &mut Wire, file: &Path, game: &str, base: &Sets, r: &mut Report) -> io::Result<Option<Sets>> {
+    let mine = match sets::read(file) {
+        Ok(mine) => mine,
+        Err(e) => { r.errors.push(e); return Ok(None) }
+    };
+    wire.send(&Msg::Sets { game: game.into(), sets: mine.clone(), base: base.clone() })?;
+    let both = match wire.recv(LARGE)? {
+        Msg::SetsAre(both) => both,
+        Msg::Err(e) => { r.errors.push(e); return Ok(None) }
+        _ => return Err(bad("Unexpected answer")),
+    };
+    // One saved or deleted here while we waited stays that way, and goes over next time.
+    match sets::update(file, |now| *now = sets::merge(now, &both, &mine)) {
+        Ok(changed) => r.sets = changed,
+        Err(e) => { r.errors.push(e); return Ok(None) }
+    }
+    Ok(Some(both))
 }
 
 // ---------------------------------------------------------------- the host's side
@@ -797,7 +835,7 @@ fn serve(dev: &dyn Device, stream: TcpStream, stop: &AtomicBool, asking: &Mutex<
             };
             let mut served = Served::default();
             let result = serve_mods(&mut wire, dev, &peer, stop, &mut served);
-            if !(served.got.is_empty() && served.sent.is_empty() && served.removed.is_empty()) {
+            if !(served.got.is_empty() && served.sent.is_empty() && served.removed.is_empty()) || served.sets {
                 dev.served(&peer.name, served);
             }
             match result {
@@ -888,6 +926,21 @@ fn serve_one(wire: &mut Wire, dev: &dyn Device, msg: Msg, shelves: &mut BTreeMap
             }),
             None => Err(UNLISTED.into()),
         },
+        Msg::Sets { game, sets: theirs, base } => {
+            let Some(id) = dev.games().into_iter().find(|g| *g == game) else { return wire.send(&Msg::Err("Unknown game".into())) };
+            let mut both = Sets::new();
+            let merged = sets::update(&sets::file(&dev.store(), id), |mine| {
+                *mine = sets::merge(&theirs, mine, &base);
+                both = mine.clone();
+            });
+            match merged {
+                Ok(changed) => {
+                    served.sets |= changed;
+                    return wire.send(&Msg::SetsAre(both));
+                }
+                Err(e) => Err(e),
+            }
+        }
         _ => return Err(bad("Unexpected message")),
     };
     wire.send(&result.map_or_else(Msg::Err, |_| Msg::Ok))

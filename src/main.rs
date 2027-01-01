@@ -3,6 +3,7 @@
 mod devices;
 mod link;
 mod mods;
+mod sets;
 #[cfg(target_os = "linux")]
 mod shortcuts;
 
@@ -10,6 +11,7 @@ use mods::doubles::Doubles;
 use mods::import::{self, Found, Imported, Target};
 use mods::{Answers, Candidate, Item, Outcome, R, busy, ini_get};
 use serde::Serialize;
+use sets::{Set, Sets};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -87,6 +89,11 @@ fn libraries(app: &AppHandle) -> Vec<PathBuf> {
 /// What the game's own folder is called among the picked folders.
 fn own_folder(g: &Game) -> String {
     format!("{}:game", g.id)
+}
+
+/// Where Baffle keeps its own files.
+fn store(app: &AppHandle) -> PathBuf {
+    app.path().app_data_dir().unwrap_or_default()
 }
 
 /// Where the game is installed: the folder the user picked, or Steam's.
@@ -173,6 +180,7 @@ struct Status {
     picked: bool,
     site: &'static str,
     mods: Vec<Item>,
+    sets: Sets,
 }
 
 #[tauri::command(async)]
@@ -191,6 +199,7 @@ fn status(app: AppHandle) -> Vec<Status> {
                 name: g.name,
                 installed: own.is_some(),
                 mods,
+                sets: sets::read(&sets::file(&store(&app), g.id)).unwrap_or_default(),
                 folder,
                 picked: picked.contains_key(g.id),
                 site: g.site,
@@ -206,6 +215,17 @@ fn set_enabled(app: AppHandle, game: &str, rel: &str, enable: bool) -> R<()> {
         return mods::game::set_enabled(&need_game(&app, game)?, id, enable);
     }
     mods::set_enabled(&need_mods(&app, game)?, rel, enable)
+}
+
+/// Saves a mod set under `name`, or deletes it when there are no `mods`.
+#[tauri::command(async)]
+fn save_set(app: AppHandle, game: &str, name: String, mods: Option<Set>) -> R<()> {
+    let file = sets::file(&store(&app), self::game(game)?.id);
+    sets::update(&file, |sets| match mods {
+        Some(mods) => { sets.insert(name, mods); }
+        None => { sets.remove(&name); }
+    })?;
+    Ok(())
 }
 
 /// What's there twice, and paints left behind by bikes.
@@ -521,7 +541,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            status, set_enabled, set_all, remove, restore, doubles, install, forget_unpacked, downloads, find_imports, pick_import, import_mods, stop_import, pick_files, pick_folder, open, find_update, install_update,
+            status, set_enabled, set_all, remove, restore, doubles, save_set, install, forget_unpacked, downloads, find_imports, pick_import, import_mods, stop_import, pick_files, pick_folder, open, find_update, install_update,
             devices::devices, devices::set_hosting, devices::set_by_hand, devices::forget, devices::find_hosts, devices::pair,
             devices::pair_answer, devices::sync, devices::stop_sync, devices::add_to_steam
         ])
